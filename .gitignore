@@ -56,3 +56,6 @@ junit*.xml
 
 # Operating system metadata
 .DS_Store
+
+# Private interview preparation and resume material
+/docs/interview/

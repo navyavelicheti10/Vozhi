@@ -172,6 +172,5 @@ Check logs with `docker compose logs backend` and readiness with `/health/ready`
 - [Roadmap, decisions and actual validation](docs/VOZHI_ENGINEERING_ROADMAP.md)
 - [Stage changelog](docs/VOZHI_ENGINEERING_CHANGELOG.md)
 - [Retrieval experiments, formulas and failure analysis](docs/RETRIEVAL_EVALUATION.md)
-- [Interview questions, tradeoffs and debugging scenarios](docs/VOZHI_INTERVIEW_PREPARATION.md)
 
 Next priorities are current official-source revalidation, independently reviewed multilingual/held-out relevance labels, reviewed eligibility rules, live Sarvam/Twilio verification, browser/device tests and a durable job/identity architecture if deploying to multiple workers or public users.

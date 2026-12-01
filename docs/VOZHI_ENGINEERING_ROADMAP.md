@@ -24,7 +24,7 @@ The original audit found an extraction retry loop, fake provider success, unsign
 | 9 | Performance and observability | COMPLETED | Real retrieval/API measurements, bounded content-free process metrics, stage timing, safe failures and request IDs. No load/SLO claim. |
 | 10 | Data pipeline and source quality | NEEDS REVIEW | Nondestructive incremental pipeline and real SQLite/Qdrant regressions pass. Live scraper compatibility, source freshness and the apparent Madilu content mismatch require review. |
 | 11 | Docker and deployment | COMPLETED | Core backend/frontend images built, all three services healthy, proxy/cookies and DB/vector persistence verified. Optional semantic/OCR image builds remain unverified; their local model paths passed. |
-| 12 | Documentation and demo | COMPLETED | README, audit, roadmap, changelog, generated evaluation, six-scenario real HTTP demo and interview preparation delivered. Tamil demo explicitly reports missing translation service. |
+| 12 | Documentation and demo | COMPLETED | README, audit, roadmap, changelog, generated evaluation, six-scenario real HTTP demo delivered. Tamil demo explicitly reports missing translation service. |
 | 13 | Final engineering / production review | NEEDS REVIEW | Code/local verification complete; production acceptance awaits the live-service and data-quality checks above. No unresolved critical code defect is silently treated as fixed. |
 
 ## Decisions
@@ -50,7 +50,7 @@ The original audit found an extraction retry loop, fake provider success, unsign
 | Evaluation | govassist/evaluation/retrieval_v1.json; metrics.py, run_retrieval_eval.py, run_demo.py; generated results/. |
 | Frontend | Existing app page/layout/styles, protocol helper, config/package/lock, README and Node/browser tests. Existing UI components preserved. |
 | Validation and deployment | tests/; test_graph.py; main.py; pyproject.toml, uv.lock, requirements.txt, .env.example, .gitignore; Dockerfiles, dockerignores, compose.yaml. |
-| Documentation | README, this roadmap, changelog, technical audit, engineering report, retrieval evaluation and interview preparation. Historical root docs marked superseded. |
+| Documentation | README, this roadmap, changelog, technical audit, engineering report and retrieval evaluation. Historical root docs marked superseded. |
 
 No original raw scheme file was changed. No real credentials were added and no live outbound message was sent.
 
@@ -87,7 +87,7 @@ Negative abstention was 4/6 for BM25 and 1/6 for dense methods. Four native-lang
 5. Keep one worker until shared session admission/locking and durable job execution exist. Anonymous cookie ownership is not a cross-device login system. Add retention controls and distributed metrics if deployment needs them.
 6. Treat the grounding guard as a heuristic and NDJSON as buffered delivery. OCR/model inputs are bounded but worker processes do not impose a hard kill deadline. Live prompt fit and semantic answer quality remain provider-dependent checks.
 
-See VOZHI_ENGINEERING_REPORT.md for the detailed twelve-part handoff, deployment commands, measured resources, demo outcomes and resume bullets; VOZHI_INTERVIEW_PREPARATION.md contains 15 technical Q&A, five trade-offs and five debugging scenarios.
+See VOZHI_ENGINEERING_REPORT.md for the technical handoff, deployment commands, measured resources and demo outcomes.
 
 ## Environment follow-up on 2026-12-01
 

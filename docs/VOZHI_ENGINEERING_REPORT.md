@@ -33,7 +33,7 @@ There were no SQLite/vector stores or usable automated suites in the fresh check
 | 9 | Content-free request IDs, bounded process counters/duration samples, admin metrics endpoint and bounded provider timeouts. |
 | 10 | Nondestructive seed/upsert/snapshot merge, source allowlists/robots/retries, stable IDs, hashes and incremental vector manifests. Partial updates preserve source fields; changed policy invalidates reviewed rules. |
 | 11 | Locked dependency groups, core/CPU semantic/OCR Docker targets, non-root app processes, digest-pinned bases/Qdrant, named volumes and readiness-based Compose dependencies. |
-| 12–13 | README, audit, roadmap, changelog, generated experiments, runnable six-scenario demo and grounded interview preparation; independent review and final verification. |
+| 12–13 | README, audit, roadmap, changelog, generated experiments, runnable six-scenario demo; independent review and final verification. |
 
 ## 4. Architecture after improvement
 
@@ -109,13 +109,3 @@ Normal discovery, multiple conditions, PDF extraction, insufficient evidence, el
 6. One API worker and anonymous browser ownership are supported. Distributed locking, authenticated cross-device identity, durable WhatsApp/scrape jobs, retention policy and fleet metrics are future architecture work.
 7. Twilio media redirects are rejected. A real provider CDN flow needs separate validation. Live scraping/browser-source compatibility has not been established by offline ingestion tests.
 8. Core Docker deployment was verified; optional semantic/OCR images, OS-level image scanning, sustained load tests and an independently curated larger evaluation set remain review work.
-
-## 11. Resume-ready description
-
-- Stabilized a multilingual FastAPI/LangGraph assistant around one bounded text/document workflow, durable SQLite conversations, signed session ownership and automated regression/browser checks, including real image and scanned-PDF OCR.
-- Implemented BM25, BGE dense and RRF hybrid retrieval with a 58-query benchmark over 46 source-backed schemes; measured section-dense Recall@3 of 0.923 versus 0.904 for the original BGE format, while identifying hybrid latency and negative-query limitations.
-- Built voluntary beneficiary profiles and a deterministic source-backed eligibility engine with explicit unknown/unverified states, plus reproducible non-root Docker deployment and content-free stage metrics.
-
-## 12. Interview preparation
-
-[VOZHI_INTERVIEW_PREPARATION.md](VOZHI_INTERVIEW_PREPARATION.md) contains 15 implementation-grounded technical questions and answers, five architectural trade-off questions and five debugging scenarios. Answers distinguish measured behavior, mocked provider tests and remaining production boundaries.

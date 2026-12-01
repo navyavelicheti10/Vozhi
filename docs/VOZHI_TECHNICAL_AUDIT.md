@@ -52,7 +52,7 @@ At audit start no usable automated backend or frontend suite, Docker files, inst
 4. Harden grounding, source attribution and abstention.
 5–6. Optional validated profiles and independently testable evidence-backed eligibility rules.
 7–10. Multilingual/voice regression coverage, integration tests, latency/error observability and ingestion quality.
-11–13. Container deployment, consolidated documentation, measured final audit and interview material.
+11–13. Container deployment, consolidated documentation and measured final audit.
 
 ## Final review
 

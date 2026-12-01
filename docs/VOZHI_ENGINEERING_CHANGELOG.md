@@ -23,7 +23,7 @@
 
 - Split locked core/ML/OCR/scraper dependencies, selecting CPU torch for optional ML and preserving legacy dependencies as an extra.
 - Added backend/frontend Dockerfiles and Compose with health dependencies, persistence and loopback ports; actual core backend/frontend builds and three-service readiness verified.
-- Added grounded architecture/evaluation/interview material. Final results and outstanding credential-dependent checks are tracked in the roadmap.
+- Added architecture and evaluation documentation. Final results and outstanding credential-dependent checks are tracked in the roadmap.
 
 Final validation: 140 backend tests and five subtests passed with real OCR enabled; 10 Node tests and eight real Chromium checks passed; Ruff/typecheck/lint/production builds passed. Core Python and full frontend package-advisory audits report zero known vulnerabilities. SQLite/signing-key and vector-volume persistence survived recreation/restart. Six real HTTP scenarios record missing Tamil translation credentials explicitly rather than claiming success.
 
