@@ -1,25 +1,22 @@
-import json
 import logging
-import os
 import re
 import time
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+from urllib.robotparser import RobotFileParser
+
+from govassist.config import get_settings
+from govassist.ingestion.quality import allowed_source_url, allowed_asset_url, persist_snapshot, validate_scraped_record
 from playwright.async_api import async_playwright
 
 logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO"),
+    level=get_settings().log_level,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 logger = logging.getLogger(__name__)
-OUTPUT_FILE = os.getenv("SCRAPE_OUTPUT_FILE", "data/raw/scheme.json")
-MAX_SCHEMES_PER_CATEGORY = int(os.getenv("MAX_SCHEMES_PER_CATEGORY", "0")) or None
-
-CATEGORY_URLS = [
-    "https://www.myscheme.gov.in/search/category/Agriculture,Rural%20%26%20Environment",
-    "https://www.myscheme.gov.in/search/category/Banking,Financial%20Services%20and%20Insurance",
-    "https://www.myscheme.gov.in/search/category/Education%20%26%20Learning",
-    "https://www.myscheme.gov.in/search/category/Health%20%26%20Wellness",
-    "https://www.myscheme.gov.in/search/category/Women%20and%20Child"
-]
+OUTPUT_FILE = str(get_settings().scrape_output_file)
+MAX_SCHEMES_PER_CATEGORY = get_settings().scrape_max_schemes_per_category or None
+CATEGORY_URLS = get_settings().scrape_category_urls
 
 
 def clean_text(text):
@@ -55,10 +52,9 @@ def remove_garbage(text):
         "You have already submitted an application for this scheme. You may apply again only after 30 days i.e. after",
     ]
 
-    for g in garbage_words:
-        text = text.replace(g, "")
-
-    return clean_text(text)
+    # Remove standalone navigation labels only; never mutate words inside policy content.
+    lines = [line for line in text.splitlines() if line.strip() not in garbage_words]
+    return clean_text("\n".join(lines))
 
 
 def split_items(text):
@@ -203,24 +199,72 @@ async def extract_section(page, keywords):
     return ""
 
 
+_robots_cache = {}
+_crawl_last_visit = {}
+
+
+async def safe_goto(page, url):
+    if not allowed_source_url(url):
+        raise ValueError("Navigation to non-official source is forbidden")
+    settings = get_settings()
+    agent = settings.scrape_user_agent.split("/", 1)[0]
+    parsed = urlsplit(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    if origin not in _robots_cache:
+        response = await page.request.get(origin + "/robots.txt", timeout=settings.scrape_navigation_timeout_ms, max_redirects=0)
+        if response.status == 404:
+            rules = RobotFileParser()
+            rules.parse([])
+        elif response.status == 200:
+            rules = RobotFileParser()
+            rules.parse((await response.text()).splitlines())
+        else:
+            raise RuntimeError("Unable to check source crawl permissions")
+        _robots_cache[origin] = rules
+    if not _robots_cache[origin].can_fetch(agent, url):
+        raise ValueError("Source robots policy disallows this URL")
+    delay = _robots_cache[origin].crawl_delay(agent) or _robots_cache[origin].crawl_delay("*") or settings.scrape_request_delay
+    delay = max(delay, settings.scrape_request_delay)
+    if delay > 60:
+        raise RuntimeError("Source requests a long crawl interval; schedule a dedicated ingestion job")
+    for attempt in range(settings.scrape_max_retries + 1):
+        wait_seconds = delay - (time.monotonic() - _crawl_last_visit.get(origin, 0))
+        if wait_seconds > 0:
+            await page.wait_for_timeout(wait_seconds * 1000)
+        _crawl_last_visit[origin] = time.monotonic()
+        try:
+            response = await page.goto(url, timeout=settings.scrape_navigation_timeout_ms, wait_until="domcontentloaded")
+            if not allowed_source_url(page.url):
+                raise ValueError("Source redirected outside the official host")
+            if response and response.status >= 400:
+                raise RuntimeError(f"Source returned HTTP {response.status}")
+            return
+        except ValueError:
+            raise
+        except Exception:
+            if attempt == settings.scrape_max_retries:
+                raise
+            await page.wait_for_timeout(1000 * (attempt + 1))
+
+
 # ✅ GET LINKS
 async def get_scheme_links(page, url):
     logger.info("[LINKS] Opening category page: %s", url)
     t0 = time.monotonic()
 
-    await page.goto(url, timeout=60000)
+    await safe_goto(page, url)
     logger.info("[LINKS] Page loaded, waiting for network idle...")
-    await page.wait_for_load_state("networkidle")
-    logger.info("[LINKS] Network idle reached. Waiting 7s for dynamic content...")
+    await page.wait_for_load_state("domcontentloaded", timeout=get_settings().scrape_navigation_timeout_ms)
+    logger.info("[LINKS] Network idle reached. Waiting for configured dynamic content delay...")
 
     # Extra wait for dynamic content
-    await page.wait_for_timeout(7000)
-    logger.info("[LINKS] Dynamic content wait done. Starting scroll (10 passes)...")
+    await page.wait_for_timeout(get_settings().scrape_dynamic_wait_ms)
+    logger.info("[LINKS] Dynamic content wait done. Starting configured scroll passes...")
 
     # Scroll more (important for lazy loading)
-    for scroll_i in range(10):
+    for scroll_i in range(get_settings().scrape_scroll_passes):
         await page.mouse.wheel(0, 4000)
-        await page.wait_for_timeout(1500)
+        await page.wait_for_timeout(get_settings().scrape_scroll_wait_ms)
         logger.debug("[LINKS] Scroll pass %d/10 complete", scroll_i + 1)
 
     logger.info("[LINKS] Scrolling done. Extracting scheme links...")
@@ -230,8 +274,8 @@ async def get_scheme_links(page, url):
     )
 
     links = sorted(set([
-        l for l in links
-        if l and "/schemes/" in l and len(l.split("/schemes/")[-1]) < 40
+        link for link in links
+        if link and allowed_source_url(link) and urlsplit(link).path.startswith("/schemes/")
     ]))
 
     elapsed = time.monotonic() - t0
@@ -243,9 +287,9 @@ async def scrape_scheme(page, url, category):
     t0 = time.monotonic()
     try:
         logger.info("[SCHEME] Navigating to: %s", url)
-        await page.goto(url, timeout=60000)
+        await safe_goto(page, url)
         logger.debug("[SCHEME] Waiting for network idle on: %s", url)
-        await page.wait_for_load_state("networkidle")
+        await page.wait_for_load_state("domcontentloaded", timeout=get_settings().scrape_navigation_timeout_ms)
 
         # Dismiss popups
         try:
@@ -326,12 +370,13 @@ async def scrape_scheme(page, url, category):
             "documents_required": documents_list,
             "application_process": remove_garbage(application),
             "official_link": url,
-            "tags": []
+            "tags": [],
+            "scraped_at": datetime.now(timezone.utc).isoformat(),
         }
 
         elapsed = time.monotonic() - t0
         logger.info("[SCHEME] ✓ Scraped '%s' in %.1fs", scheme["scheme_name"], elapsed)
-        return scheme
+        return validate_scraped_record(scheme)
 
     except Exception as e:
         elapsed = time.monotonic() - t0
@@ -359,9 +404,18 @@ async def main():
         logger.info("[PIPELINE] Chromium launched OK")
 
         context = await browser.new_context(
-            user_agent="Mozilla/5.0"
+            user_agent=get_settings().scrape_user_agent
         )
 
+        async def guard_navigation(route):
+            request = route.request
+            permitted = allowed_source_url(request.url) if request.is_navigation_request() else allowed_asset_url(request.url)
+            if not permitted:
+                await route.abort()
+            else:
+                await route.continue_()
+
+        await context.route("**/*", guard_navigation)
         page = await context.new_page()
         logger.info("[PIPELINE] Browser context and page ready")
 
@@ -371,7 +425,12 @@ async def main():
             logger.info("")
             logger.info("[CATEGORY %d/%d] Starting: %s", cat_idx, len(CATEGORY_URLS), category)
 
-            links = await get_scheme_links(page, url)
+            try:
+                links = await get_scheme_links(page, url)
+            except Exception as exc:
+                failed_links += 1
+                logger.warning("Category unavailable: %s", type(exc).__name__)
+                continue
 
             if MAX_SCHEMES_PER_CATEGORY:
                 links = links[:MAX_SCHEMES_PER_CATEGORY]
@@ -395,7 +454,7 @@ async def main():
                     cat_failed += 1
                     failed_links += 1
 
-                await page.wait_for_timeout(1500)
+                await page.wait_for_timeout(get_settings().scrape_scroll_wait_ms)
 
             cat_elapsed = time.monotonic() - cat_start
             logger.info(
@@ -413,14 +472,8 @@ async def main():
 
     try:
         output_path = OUTPUT_FILE
-        output_dir = os.path.dirname(output_path)
-        if output_dir:
-            os.makedirs(output_dir, exist_ok=True)
-
-        logger.info("[PERSIST] Writing JSON to: %s", output_path)
-        with open(output_path, "w", encoding="utf-8") as file:
-            json.dump(all_data, file, ensure_ascii=False, indent=2)
-        logger.info("[PERSIST] JSON written OK (%d bytes)", os.path.getsize(output_path))
+        snapshot_count = persist_snapshot(output_path, all_data)
+        logger.info("[PERSIST] Snapshot safely merged: %d records", snapshot_count)
 
         logger.info("[PERSIST] Inserting %d schemes into SQLite...", len(all_data))
         from govassist.api.db_utils import insert_scheme
@@ -438,7 +491,8 @@ async def main():
         logger.info("========================================")
 
     except Exception as e:
-        logger.exception("[PERSIST] Failed to persist scraped schemes: %s", e)
+        logger.error("[PERSIST] Failed to persist scraped schemes: %s", type(e).__name__)
+        raise
 
 
 if __name__ == "__main__":

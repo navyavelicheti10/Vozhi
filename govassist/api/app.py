@@ -1,2 +1,2 @@
-from govassist.api.api import app
+from govassist.api.api import app as app
 

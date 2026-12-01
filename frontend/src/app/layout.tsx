@@ -1,25 +1,10 @@
 import type { Metadata } from "next";
-import { Inter, DM_Sans } from "next/font/google";
 import "./globals.css";
-
-const inter = Inter({
-  variable: "--font-inter",
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
-  display: "swap",
-});
-
-const dmSans = DM_Sans({
-  variable: "--font-dm-sans",
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
-  display: "swap",
-});
 
 export const metadata: Metadata = {
   title: "Vozhi – India's Intelligent Benefits Orchestrator",
   description:
-    "Agentic Graph-RAG AI that discovers, verifies, and bundles government schemes using LangGraph, LlamaIndex, and Sarvam.",
+    "Discover government schemes and review supporting evidence using text, documents, and multilingual voice services.",
 };
 
 export default function RootLayout({
@@ -29,7 +14,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body className={`${inter.variable} ${dmSans.variable} antialiased`}>
+      <body className="antialiased">
         {children}
       </body>
     </html>

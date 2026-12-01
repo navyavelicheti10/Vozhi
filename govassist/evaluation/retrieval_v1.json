@@ -1,0 +1,756 @@
+{
+  "version": "snapshot-seed-v1",
+  "label_status": "source-snapshot validated; independent human and current-official-source review pending",
+  "limitations": [
+    "58 manually authored seed examples (52 answerable, 6 negative/clarification); generated query variations are not independent test users.",
+    "Relevance labels verified against shipped scraped source content and source URL, not current official policy. No eligibility claims are inferred.",
+    "Single positive labels are intentionally conservative and incomplete; other schemes may also be relevant. Precision should not be treated as exhaustive relevance quality.",
+    "Small source corpus has extraction errors and no last-verified dates. Madilu Kit is excluded from labels due to content mismatch.",
+    "English BM25 runs on original multilingual text without online translation; multilingual failure results must be reported.",
+    "No parameter tuning or claims of improvement are based on this seed set; a separately curated held-out set is required."
+  ],
+  "examples": [
+    {
+      "query_id": "v1-001",
+      "query": "What does Pradhan Mantri Suraksha Bima Yojana cover?",
+      "language": "en",
+      "category": "simple",
+      "relevant_scheme_ids": [
+        "pmsby"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/pmsby",
+      "label_evidence": "Individual bank account holders",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-002",
+      "query": "PMSBY insurance enrolment age",
+      "language": "en",
+      "category": "acronym",
+      "relevant_scheme_ids": [
+        "pmsby"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/pmsby",
+      "label_evidence": "18 years",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-003",
+      "query": "Gujarat subsidy for a dairy farm with twenty milch animals",
+      "language": "en",
+      "category": "farmer",
+      "relevant_scheme_ids": [
+        "ssieemaf"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/ssieemaf",
+      "label_evidence": "Gujarat",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-004",
+      "query": "Himachal Pradesh farmer goat husbandry training support",
+      "language": "en",
+      "category": "farmer",
+      "relevant_scheme_ids": [
+        "kbpyy"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/kbpyy",
+      "label_evidence": "Himachal Pradesh",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-005",
+      "query": "Assam small marginal farmer agriculture tools assistance",
+      "language": "en",
+      "category": "state",
+      "relevant_scheme_ids": [
+        "mmkssy-assam"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/mmkssy-assam",
+      "label_evidence": "Assam",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-006",
+      "query": "Assam farmer older than 21 seeking agricultural equipment",
+      "language": "en",
+      "category": "age",
+      "relevant_scheme_ids": [
+        "mmkssy-assam"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/mmkssy-assam",
+      "label_evidence": "21",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-007",
+      "query": "Himachal livestock owner whose buffalo produces fifteen litres milk daily",
+      "language": "en",
+      "category": "occupation",
+      "relevant_scheme_ids": [
+        "uppy"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/uppy",
+      "label_evidence": "15 liters",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-008",
+      "query": "Rajasthan girl students studying agriculture incentive",
+      "language": "en",
+      "category": "student",
+      "relevant_scheme_ids": [
+        "itg"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/itg",
+      "label_evidence": "Rajasthan",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-009",
+      "query": "Unemployed Sikkim youth with Class V certificate wants startup support",
+      "language": "en",
+      "category": "entrepreneurship",
+      "relevant_scheme_ids": [
+        "syss"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/syss",
+      "label_evidence": "Class V",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-010",
+      "query": "Assam housing loan family income Aponar Apon Ghar",
+      "language": "en",
+      "category": "income",
+      "relevant_scheme_ids": [
+        "aag"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/aag",
+      "label_evidence": "Assam",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-011",
+      "query": "Health insurance for permanent residents of Nagaland",
+      "language": "en",
+      "category": "state",
+      "relevant_scheme_ids": [
+        "cmhisn"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/cmhisn",
+      "label_evidence": "Nagaland",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-012",
+      "query": "Punjab Scheduled Caste below poverty line direct lending",
+      "language": "en",
+      "category": "occupation",
+      "relevant_scheme_ids": [
+        "dls-punjab"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/dls-punjab",
+      "label_evidence": "Punjab",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-013",
+      "query": "Sikkim BPL resident aged sixty seeks old age pension",
+      "language": "en",
+      "category": "age",
+      "relevant_scheme_ids": [
+        "ignoaps-sikkim"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/ignoaps-sikkim",
+      "label_evidence": "60",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-014",
+      "query": "Maharashtra roadside cobbler stall assistance",
+      "language": "en",
+      "category": "occupation",
+      "relevant_scheme_ids": [
+        "lgss"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/lgss",
+      "label_evidence": "Roadside Cobbler",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-015",
+      "query": "Self employed shopkeeper age thirty wants pension scheme",
+      "language": "en",
+      "category": "multiple_conditions",
+      "relevant_scheme_ids": [
+        "nps-tsep"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/nps-tsep",
+      "label_evidence": "18 to 40",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-016",
+      "query": "Loan for a student admitted to an ITI course",
+      "language": "en",
+      "category": "student",
+      "relevant_scheme_ids": [
+        "sl"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/sl",
+      "label_evidence": "Industrial Training Institutes",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-017",
+      "query": "Stand Up India greenfield business loan for a woman",
+      "language": "en",
+      "category": "entrepreneurship",
+      "relevant_scheme_ids": [
+        "sui"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/sui",
+      "label_evidence": "Greenfield",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-018",
+      "query": "Retired university teacher seeking research Emeritus Fellowship",
+      "language": "en",
+      "category": "occupation",
+      "relevant_scheme_ids": [
+        "ef"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/ef",
+      "label_evidence": "superannuated",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-019",
+      "query": "Ministry of External Affairs internship graduate qualification",
+      "language": "en",
+      "category": "student",
+      "relevant_scheme_ids": [
+        "ip-mea"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/ip-mea",
+      "label_evidence": "graduate degree",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-020",
+      "query": "Overseas scholarship for disabled student pursuing PhD abroad",
+      "language": "en",
+      "category": "student",
+      "relevant_scheme_ids": [
+        "nos-swd"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/nos-swd",
+      "label_evidence": "abroad",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-021",
+      "query": "Uttar Pradesh school scholarship parents income two lakh",
+      "language": "en",
+      "category": "income",
+      "relevant_scheme_ids": [
+        "pmrs"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/pmrs",
+      "label_evidence": "2 Lakh",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-022",
+      "query": "Post matric scholarship for students with disabilities in class eleven",
+      "language": "en",
+      "category": "student",
+      "relevant_scheme_ids": [
+        "post-dis"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/post-dis",
+      "label_evidence": "Class 11th",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-023",
+      "query": "Scholarship for Scheduled Tribe students studying post secondary in India",
+      "language": "en",
+      "category": "student",
+      "relevant_scheme_ids": [
+        "post-st"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/post-st",
+      "label_evidence": "post-secondary",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-024",
+      "query": "Research funding for regularly appointed faculty members",
+      "language": "en",
+      "category": "occupation",
+      "relevant_scheme_ids": [
+        "rgisfm"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/rgisfm",
+      "label_evidence": "Faculty members",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-025",
+      "query": "Vocational training financial assistance for widow of an ex serviceman",
+      "language": "en",
+      "category": "women",
+      "relevant_scheme_ids": [
+        "rmewf-vocational-training"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/rmewf-vocational-training",
+      "label_evidence": "widow",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-026",
+      "query": "Mizo student scholarship Sainik School Imphal",
+      "language": "en",
+      "category": "state",
+      "relevant_scheme_ids": [
+        "scossi"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/scossi",
+      "label_evidence": "Mizoram",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-027",
+      "query": "Single girl child pursuing PhD Savitribai fellowship",
+      "language": "en",
+      "category": "women",
+      "relevant_scheme_ids": [
+        "sjpfsgc"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/sjpfsgc",
+      "label_evidence": "Ph.D.",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-028",
+      "query": "Free cancer chemotherapy for state government employees",
+      "language": "en",
+      "category": "health",
+      "relevant_scheme_ids": [
+        "cmfccs"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/cmfccs",
+      "label_evidence": "State Government Employees",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-029",
+      "query": "Jharkhand construction worker medical reimbursement scheme",
+      "language": "en",
+      "category": "occupation",
+      "relevant_scheme_ids": [
+        "cpy"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/cpy",
+      "label_evidence": "Jharkhand",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-030",
+      "query": "Kerala BPL child age seventeen cancer treatment support",
+      "language": "en",
+      "category": "multiple_conditions",
+      "relevant_scheme_ids": [
+        "css"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/css",
+      "label_evidence": "18 years",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-031",
+      "query": "Delhi patient annual family income three lakhs treatment fund",
+      "language": "en",
+      "category": "income",
+      "relevant_scheme_ids": [
+        "dak"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/dak",
+      "label_evidence": "3 lacs",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-032",
+      "query": "Kerala differently abled person medical treatment surgery assistance",
+      "language": "en",
+      "category": "health",
+      "relevant_scheme_ids": [
+        "drfdamt"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/drfdamt",
+      "label_evidence": "Kerala",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-033",
+      "query": "Nutrition support pregnant women lactating mothers and children under six",
+      "language": "en",
+      "category": "women",
+      "relevant_scheme_ids": [
+        "icdss"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/icdss",
+      "label_evidence": "Pregnant women",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-034",
+      "query": "Arunachal Pradesh registered building worker medical assistance",
+      "language": "en",
+      "category": "state",
+      "relevant_scheme_ids": [
+        "maapbandocwwb"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/maapbandocwwb",
+      "label_evidence": "Arunachal Pradesh",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-035",
+      "query": "Rajasthan widow aged eighteen seeking pension Ekal Nari",
+      "language": "en",
+      "category": "women",
+      "relevant_scheme_ids": [
+        "cmenspy"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/cmenspy",
+      "label_evidence": "Rajasthan",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-036",
+      "query": "Delhi poor widow income below one lakh assistance daughter marriage",
+      "language": "en",
+      "category": "income",
+      "relevant_scheme_ids": [
+        "famdpwog"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/famdpwog",
+      "label_evidence": "1,00,000",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-037",
+      "query": "Gujarat woman business support Mahila Utkarsh Yojana",
+      "language": "en",
+      "category": "women",
+      "relevant_scheme_ids": [
+        "mmuy"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/mmuy",
+      "label_evidence": "Gujarat",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-038",
+      "query": "Chhattisgarh school girls free cycle Saraswati Cycle Yojana",
+      "language": "en",
+      "category": "state",
+      "relevant_scheme_ids": [
+        "scy"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/scy",
+      "label_evidence": "Chhattisgarh",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-039",
+      "query": "Udyogini business assistance woman family income under 150000",
+      "language": "en",
+      "category": "income",
+      "relevant_scheme_ids": [
+        "us"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/us",
+      "label_evidence": "1,50,000",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-040",
+      "query": "West Bengal unmarried girl education Kanyashree Prakalpa",
+      "language": "en",
+      "category": "women",
+      "relevant_scheme_ids": [
+        "wbkanyashree"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/wbkanyashree",
+      "label_evidence": "West Bengal",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-041",
+      "query": "Woman scientist aged thirty returning after career break WOS C",
+      "language": "en",
+      "category": "age",
+      "relevant_scheme_ids": [
+        "wos-c"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/wos-c",
+      "label_evidence": "27 and 45",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-042",
+      "query": "im a shop owner can i get a pension",
+      "language": "en",
+      "category": "colloquial",
+      "relevant_scheme_ids": [
+        "nps-tsep"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/nps-tsep",
+      "label_evidence": "shop owner",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-043",
+      "query": "pradhan mantri suraksha beema yojna accident cover",
+      "language": "en",
+      "category": "spelling",
+      "relevant_scheme_ids": [
+        "pmsby"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/pmsby",
+      "label_evidence": "bank",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-044",
+      "query": "குஜராத்தில் பெண்களுக்கு தொழில் தொடங்க உதவும் திட்டம் என்ன?",
+      "language": "ta",
+      "category": "multilingual",
+      "relevant_scheme_ids": [
+        "mmuy"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/mmuy",
+      "label_evidence": "Gujarat",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-045",
+      "query": "மேற்கு வங்கத்தில் பெண் மாணவிகளுக்கு கன்யாஸ்ரீ திட்ட உதவி",
+      "language": "ta",
+      "category": "multilingual",
+      "relevant_scheme_ids": [
+        "wbkanyashree"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/wbkanyashree",
+      "label_evidence": "West Bengal",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-046",
+      "query": "Sikkim முதியோர் pension வயது 60 BPL குடும்பம்",
+      "language": "ta",
+      "category": "code_mixed",
+      "relevant_scheme_ids": [
+        "ignoaps-sikkim"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/ignoaps-sikkim",
+      "label_evidence": "60",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-047",
+      "query": "Assam vivasayi small farmer tools subsidy venum",
+      "language": "ta-Latn",
+      "category": "transliteration",
+      "relevant_scheme_ids": [
+        "mmkssy-assam"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/mmkssy-assam",
+      "label_evidence": "Assam",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-048",
+      "query": "गुजरात में महिला उद्यमियों के लिए कौन सी योजना है?",
+      "language": "hi",
+      "category": "multilingual",
+      "relevant_scheme_ids": [
+        "mmuy"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/mmuy",
+      "label_evidence": "Gujarat",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-049",
+      "query": "विकलांग छात्रों के लिए विदेश में पीएचडी की छात्रवृत्ति",
+      "language": "hi",
+      "category": "multilingual",
+      "relevant_scheme_ids": [
+        "nos-swd"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/nos-swd",
+      "label_evidence": "abroad",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-050",
+      "query": "Sikkim वृद्धावस्था pension BPL age 60",
+      "language": "hi",
+      "category": "code_mixed",
+      "relevant_scheme_ids": [
+        "ignoaps-sikkim"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/ignoaps-sikkim",
+      "label_evidence": "60",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-051",
+      "query": "পশ্চিমবঙ্গের কন্যাশ্রী প্রকল্পে অবিবাহিত ছাত্রীর সহায়তা",
+      "language": "bn",
+      "category": "multilingual",
+      "relevant_scheme_ids": [
+        "wbkanyashree"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/wbkanyashree",
+      "label_evidence": "West Bengal",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-052",
+      "query": "ಮಹಿಳೆಯರಿಗೆ ಉದ್ಯೋಗಿನಿ ಯೋಜನೆಯ ಸಾಲ ಸಹಾಯ",
+      "language": "kn",
+      "category": "multilingual",
+      "relevant_scheme_ids": [
+        "us"
+      ],
+      "expected_retrieval_behavior": "retrieve",
+      "source_url": "https://www.myscheme.gov.in/schemes/us",
+      "label_evidence": "woman",
+      "notes": "Topical retrieval relevance to the supplied official-source snapshot; eligibility is not asserted."
+    },
+    {
+      "query_id": "v1-053",
+      "query": "Quantum teleportation research equipment grant for Martian residents",
+      "language": "en",
+      "category": "negative",
+      "relevant_scheme_ids": [],
+      "expected_retrieval_behavior": "abstain",
+      "source_url": null,
+      "label_evidence": null,
+      "notes": "No answer supported by this finite corpus; clarify or abstain. Not a claim about all government schemes."
+    },
+    {
+      "query_id": "v1-054",
+      "query": "Affordable penguin adoption subsidies in Antarctica",
+      "language": "en",
+      "category": "negative",
+      "relevant_scheme_ids": [],
+      "expected_retrieval_behavior": "abstain",
+      "source_url": null,
+      "label_evidence": null,
+      "notes": "No answer supported by this finite corpus; clarify or abstain. Not a claim about all government schemes."
+    },
+    {
+      "query_id": "v1-055",
+      "query": "What can I get?",
+      "language": "en",
+      "category": "ambiguous",
+      "relevant_scheme_ids": [],
+      "expected_retrieval_behavior": "clarify",
+      "source_url": null,
+      "label_evidence": null,
+      "notes": "No answer supported by this finite corpus; clarify or abstain. Not a claim about all government schemes."
+    },
+    {
+      "query_id": "v1-056",
+      "query": "Am I eligible?",
+      "language": "en",
+      "category": "missing_information",
+      "relevant_scheme_ids": [],
+      "expected_retrieval_behavior": "clarify",
+      "source_url": null,
+      "label_evidence": null,
+      "notes": "No answer supported by this finite corpus; clarify or abstain. Not a claim about all government schemes."
+    },
+    {
+      "query_id": "v1-057",
+      "query": "செவ்வாய் கிரகத்தில் பென்குயின் வளர்ப்பு உதவித்தொகை",
+      "language": "ta",
+      "category": "negative",
+      "relevant_scheme_ids": [],
+      "expected_retrieval_behavior": "abstain",
+      "source_url": null,
+      "label_evidence": null,
+      "notes": "No answer supported by this finite corpus; clarify or abstain. Not a claim about all government schemes."
+    },
+    {
+      "query_id": "v1-058",
+      "query": "मंगल ग्रह पर पेंगुइन पालन के लिए अनुदान",
+      "language": "hi",
+      "category": "negative",
+      "relevant_scheme_ids": [],
+      "expected_retrieval_behavior": "abstain",
+      "source_url": null,
+      "label_evidence": null,
+      "notes": "No answer supported by this finite corpus; clarify or abstain. Not a claim about all government schemes."
+    }
+  ]
+}

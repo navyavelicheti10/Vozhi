@@ -43,6 +43,8 @@
 }
 
 :root {
+  --font-inter: Arial, Helvetica, sans-serif;
+  --font-dm-sans: Arial, Helvetica, sans-serif;
   --background: oklch(1 0 0);
   --foreground: oklch(0.13 0 0);
   --card: oklch(1 0 0);

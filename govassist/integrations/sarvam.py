@@ -1,411 +1,233 @@
+"""Bounded Sarvam requests with explicit, safe failure semantics."""
+
+import base64
+import binascii
+import io
 import logging
 import mimetypes
-import os
-import base64
-import io
+from pathlib import Path
 import re
+import time
 import wave
-import requests
-from typing import Any, Optional
+from typing import Any
 
-from govassist.config import load_env_file
+import requests
+
+from govassist.config import get_settings
+from govassist.errors import ServiceError
 
 logger = logging.getLogger(__name__)
+MIME_OVERRIDES = {".m4a": "audio/x-m4a", ".webm": "audio/webm", ".wav": "audio/wav",
+                  ".mp3": "audio/mpeg", ".aac": "audio/aac", ".ogg": "audio/ogg", ".flac": "audio/flac"}
+SUPPORTED_TTS_LANGUAGE_CODES = {"en-IN", "hi-IN", "bn-IN", "ta-IN", "te-IN", "kn-IN", "ml-IN",
+                                "mr-IN", "gu-IN", "pa-IN", "od-IN"}
+_LANGUAGE_CODE_ALIASES = dict(zip(
+    ["en", "hi", "bn", "ta", "te", "kn", "ml", "mr", "gu", "pa", "od"],
+    ["en-IN", "hi-IN", "bn-IN", "ta-IN", "te-IN", "kn-IN", "ml-IN", "mr-IN", "gu-IN", "pa-IN", "od-IN"],
+))
+_LANGUAGE_CODE_ALIASES.update({"or": "od-IN", "tam": "ta-IN", "tel": "te-IN", "kan": "kn-IN",
+                              "mal": "ml-IN", "mar": "mr-IN", "guj": "gu-IN", "pan": "pa-IN",
+                              "ori": "od-IN", "hin": "hi-IN", "ben": "bn-IN", "eng": "en-IN"})
 
-MIME_OVERRIDES = {
-    ".m4a": "audio/x-m4a",
-    ".webm": "audio/webm",
-    ".wav": "audio/wav",
-    ".mp3": "audio/mpeg",
-    ".aac": "audio/aac",
-    ".ogg": "audio/ogg",
-    ".flac": "audio/flac",
-}
-
-SUPPORTED_TTS_LANGUAGE_CODES = {
-    "en-IN",
-    "hi-IN",
-    "bn-IN",
-    "ta-IN",
-    "te-IN",
-    "kn-IN",
-    "ml-IN",
-    "mr-IN",
-    "gu-IN",
-    "pa-IN",
-    "od-IN",
-}
-
-# Maps short/ISO-639-1 codes and BCP-47 variants that Sarvam API may return
-# to the expected "xx-IN" format used internally.
-_LANGUAGE_CODE_ALIASES: dict[str, str] = {
-    "en": "en-IN", "hi": "hi-IN", "bn": "bn-IN",
-    "ta": "ta-IN", "te": "te-IN", "kn": "kn-IN",
-    "ml": "ml-IN", "mr": "mr-IN", "gu": "gu-IN",
-    "pa": "pa-IN", "od": "od-IN", "or": "od-IN",
-    # ISO-639-2 codes
-    "tam": "ta-IN", "tel": "te-IN", "kan": "kn-IN",
-    "mal": "ml-IN", "mar": "mr-IN", "guj": "gu-IN",
-    "pan": "pa-IN", "ori": "od-IN", "hin": "hi-IN",
-    "ben": "bn-IN", "eng": "en-IN",
-}
 
 class SarvamAIClient:
-    """Wrapper for Sarvam AI chat, speech, translation, and TTS APIs."""
-    
     def __init__(self):
-        load_env_file()
-        self.api_key = os.getenv("SARVAM_API_KEY", "")
-        self.base_url = "https://api.sarvam.ai"
-        self.chat_model = os.getenv("SARVAM_CHAT_MODEL", "sarvam-m").strip() or "sarvam-m"
-        
-        if not self.api_key:
-            logger.warning("SARVAM_API_KEY not set. Sarvam integration will be mocked/fail.")
-
-    def _auth_headers(self, content_type: str = "application/json") -> dict[str, str]:
-        return {
-            "api-subscription-key": self.api_key,
-            "Content-Type": content_type,
-        }
-
-    def _post_json(
-        self,
-        endpoint: str,
-        payload: dict[str, Any],
-        timeout: int = 120,
-    ) -> requests.Response:
-        return requests.post(
-            f"{self.base_url}{endpoint}",
-            headers=self._auth_headers(),
-            json=payload,
-            timeout=timeout,
-        )
+        settings = get_settings()
+        self.api_key = settings.sarvam_api_key
+        self.base_url = settings.sarvam_base_url
+        self.chat_model = settings.sarvam_chat_model
 
     def _refresh_api_key(self) -> str:
-        load_env_file()
-        self.api_key = os.getenv("SARVAM_API_KEY", "").strip()
+        settings = get_settings()
+        self.api_key = settings.sarvam_api_key
+        self.base_url = settings.sarvam_base_url
+        self.chat_model = settings.sarvam_chat_model
+        if not self.api_key:
+            raise ServiceError("service_unconfigured", "Speech, translation or AI generation is not configured.", 503)
         return self.api_key
+
+    def _auth_headers(self, content_type: str = "application/json") -> dict[str, str]:
+        return {"api-subscription-key": self.api_key, "Content-Type": content_type}
+
+    def _post_json(self, endpoint: str, payload: dict[str, Any], timeout: int | None = None) -> requests.Response:
+        self._refresh_api_key()
+        return requests.post(f"{self.base_url}{endpoint}", headers=self._auth_headers(), json=payload,
+                             timeout=(5, timeout or get_settings().external_timeout_seconds), allow_redirects=False)
+
+    def _json_request(self, stage: str, endpoint: str, payload: dict, timeout: int | None = None) -> dict:
+        start = time.perf_counter()
+        try:
+            response = self._post_json(endpoint, payload, timeout)
+            if response.status_code != 200:
+                raise ServiceError(stage, f"The {stage} service could not complete the request.")
+            body = response.json()
+            if not isinstance(body, dict):
+                raise ValueError("Expected JSON object")
+            return body
+        except ServiceError:
+            raise
+        except (requests.RequestException, ValueError, TypeError):
+            raise ServiceError(stage, f"The {stage} service returned no usable response.") from None
+        finally:
+            logger.info("provider_stage", extra={"stage": stage, "duration_ms": round((time.perf_counter()-start)*1000, 2)})
 
     def normalize_language_code(self, language_code: str | None) -> str:
         code = (language_code or "").strip()
-        if not code:
-            return "en-IN"
-        # Exact match
         if code in SUPPORTED_TTS_LANGUAGE_CODES:
             return code
-        # Try full alias lookup first (e.g. "tel", "ta", "pa")
-        alias = _LANGUAGE_CODE_ALIASES.get(code)
-        if alias:
-            logger.debug("Normalized language code '%s' → '%s' via alias", code, alias)
-            return alias
-        # Try the primary subtag prefix (e.g. "te-Telu" → "te" → "te-IN")
-        prefix = code.split("-")[0].lower()
-        alias = _LANGUAGE_CODE_ALIASES.get(prefix)
-        if alias:
-            logger.debug("Normalized language code '%s' → '%s' via prefix '%s'", code, alias, prefix)
-            return alias
-        logger.warning("Unknown language code '%s', falling back to en-IN", code)
-        return "en-IN"
+        return _LANGUAGE_CODE_ALIASES.get(code.lower(), _LANGUAGE_CODE_ALIASES.get(code.split("-")[0].lower(), "en-IN"))
 
     def _split_tts_segments(self, text: str, max_chars: int = 500) -> list[str]:
-        normalized_text = re.sub(r"\s+", " ", (text or "").strip())
-        if not normalized_text:
-            return []
-
-        sentences = re.split(r"(?<=[.!?])\s+", normalized_text)
-        segments: list[str] = []
-        current = ""
-
-        def flush_current() -> None:
-            nonlocal current
-            value = current.strip()
-            if value:
-                segments.append(value)
-            current = ""
-
-        for sentence in sentences:
-            sentence = sentence.strip()
-            if not sentence:
-                continue
-
-            if len(sentence) > max_chars:
-                flush_current()
-                words = sentence.split()
-                chunk = ""
-                for word in words:
-                    candidate = f"{chunk} {word}".strip()
-                    if len(candidate) <= max_chars:
-                        chunk = candidate
-                    else:
-                        if chunk:
-                            segments.append(chunk)
-                        chunk = word[:max_chars]
-                if chunk:
-                    segments.append(chunk)
-                continue
-
-            candidate = f"{current} {sentence}".strip()
-            if len(candidate) <= max_chars:
-                current = candidate
-            else:
-                flush_current()
-                current = sentence
-
-        flush_current()
+        # Prefer sentence/word boundaries and preserve even long unbroken tokens.
+        remaining = re.sub(r"\s+", " ", text or "").strip()
+        segments = []
+        while len(remaining) > max_chars:
+            boundary = remaining.rfind(" ", 0, max_chars + 1)
+            if boundary < max_chars // 2:
+                boundary = max_chars
+            segments.append(remaining[:boundary])
+            remaining = remaining[boundary:].lstrip()
+        if remaining:
+            segments.append(remaining)
         return segments
-
-    def _merge_wav_chunks(self, wav_chunks: list[bytes]) -> bytes:
-        if not wav_chunks:
-            return b""
-        if len(wav_chunks) == 1:
-            return wav_chunks[0]
-
-        output_buffer = io.BytesIO()
-        output_wave = None
-        params = None
-
-        try:
-            for chunk in wav_chunks:
-                with wave.open(io.BytesIO(chunk), "rb") as input_wave:
-                    if params is None:
-                        params = input_wave.getparams()
-                        output_wave = wave.open(output_buffer, "wb")
-                        output_wave.setparams(params)
-                    elif input_wave.getparams()[:4] != params[:4]:
-                        logger.warning("Sarvam TTS chunk parameters mismatched. Falling back to the first chunk.")
-                        return wav_chunks[0]
-
-                    output_wave.writeframes(input_wave.readframes(input_wave.getnframes()))
-        except wave.Error as exc:
-            logger.warning("Failed to merge Sarvam WAV chunks cleanly: %s", exc)
-            return wav_chunks[0]
-        finally:
-            if output_wave is not None:
-                output_wave.close()
-
-        return output_buffer.getvalue()
 
     def _chunk_batches(self, items: list[str], batch_size: int = 3) -> list[list[str]]:
         return [items[index:index + batch_size] for index in range(0, len(items), batch_size)]
 
-    def _build_silence_wav(self, duration_ms: int = 500, sample_rate: int = 24000) -> bytes:
-        frame_count = max(int(sample_rate * (duration_ms / 1000)), 1)
-        buffer = io.BytesIO()
-        with wave.open(buffer, "wb") as wav_file:
-            wav_file.setnchannels(1)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(sample_rate)
-            wav_file.writeframes(b"\x00\x00" * frame_count)
-        return buffer.getvalue()
+    def _merge_wav_chunks(self, wav_chunks: list[bytes]) -> bytes:
+        if not wav_chunks:
+            raise ServiceError("tts", "The speech service returned no audio.")
+        output_buffer = io.BytesIO()
+        try:
+            with wave.open(output_buffer, "wb") as output_wave:
+                params = None
+                for chunk in wav_chunks:
+                    with wave.open(io.BytesIO(chunk), "rb") as source:
+                        current = source.getparams()
+                        # Frame counts differ across segments; format must match.
+                        signature = (current.nchannels, current.sampwidth, current.framerate, current.comptype)
+                        if params is None:
+                            params = signature
+                            output_wave.setparams(current)
+                        elif params != signature:
+                            raise ValueError("Inconsistent audio format")
+                        output_wave.writeframes(source.readframes(source.getnframes()))
+        except (wave.Error, EOFError, ValueError):
+            raise ServiceError("tts", "The speech service returned invalid audio.") from None
+        return output_buffer.getvalue()
 
     def speech_to_text(self, audio_file_path: str, language_code: str = "unknown") -> str:
-        """Transcribes incoming voice note."""
-        result = self.speech_to_text_with_metadata(audio_file_path=audio_file_path, language_code=language_code)
-        return result.get("transcript", "")
+        return self.speech_to_text_with_metadata(audio_file_path, language_code)["transcript"]
 
-    def chat_completion(
-        self,
-        messages: list[dict[str, str]],
-        model: str | None = None,
-        temperature: float = 0.2,
-        max_tokens: int = 1200,
-        reasoning_effort: str | None = None,
-        wiki_grounding: bool = False,
-    ) -> str:
-        api_key = self._refresh_api_key()
-        normalized_messages = [
-            {
-                "role": (message.get("role") or "user").strip(),
-                "content": (message.get("content") or "").strip(),
-            }
-            for message in messages
-            if (message.get("content") or "").strip()
-        ]
-        if not normalized_messages:
-            return ""
-
-        if not api_key:
-            logger.info("Mock Sarvam chat completion path hit because SARVAM_API_KEY is missing.")
-            return normalized_messages[-1]["content"]
-
-        payload: dict[str, Any] = {
-            "messages": normalized_messages,
-            "model": (model or self.chat_model or "sarvam-m").strip() or "sarvam-m",
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": False,
-            "wiki_grounding": wiki_grounding,
-        }
-        if reasoning_effort:
-            payload["reasoning_effort"] = reasoning_effort
-
+    def chat_completion(self, messages: list[dict[str, str]], model: str | None = None,
+                        temperature: float | None = None, max_tokens: int | None = None,
+                        reasoning_effort: str | None = None, wiki_grounding: bool = False) -> str:
+        normalized = [{"role": (message.get("role") or "user").strip(),
+                       "content": (message.get("content") or "").strip()}
+                      for message in messages if (message.get("content") or "").strip()]
+        if not normalized:
+            raise ServiceError("llm", "No question was provided for AI generation.", 400)
+        settings = get_settings()
+        if wiki_grounding:
+            raise ServiceError("llm", "External wiki grounding is unsupported by this evidence-only chat workflow.", 400)
+        payload = {"messages": normalized, "model": model or settings.sarvam_chat_model,
+                   "temperature": settings.llm_temperature if temperature is None else temperature,
+                   "max_tokens": settings.llm_max_tokens if max_tokens is None else max_tokens, "stream": False,
+                   "reasoning_effort": reasoning_effort if reasoning_effort is not None else settings.sarvam_reasoning_effort}
+        body = self._json_request("llm", settings.sarvam_chat_endpoint, payload, settings.llm_timeout_seconds)
         try:
-            response = self._post_json("/v1/chat/completions", payload=payload, timeout=180)
-            if response.status_code != 200:
-                logger.error("Sarvam chat completion failed: %s", response.text)
-                raise RuntimeError(f"Sarvam chat completion failed with status {response.status_code}")
-
-            body = response.json()
-            choices = body.get("choices") or []
-            message = choices[0].get("message") if choices else {}
-            content = (message or {}).get("content") or ""
-            return content.strip()
-        except Exception as exc:
-            logger.error("Sarvam chat completion exception: %s", exc)
-            raise
+            content = body["choices"][0]["message"]["content"].strip()
+            if not content:
+                raise ValueError("Empty content")
+            return content
+        except (KeyError, IndexError, TypeError, AttributeError, ValueError):
+            raise ServiceError("llm", "The AI service returned an empty response.") from None
 
     def speech_to_text_with_metadata(self, audio_file_path: str, language_code: str = "unknown") -> dict[str, str]:
-        """Transcribes incoming voice note and returns transcript plus detected language."""
         api_key = self._refresh_api_key()
-        if not api_key:
-            return {
-                "transcript": "Mock STT: Provide PM Kisan details.",
-                "language_code": "en-IN",
-            }
-            
-        url = f"{self.base_url}/speech-to-text"
-        
+        file_path = Path(audio_file_path)
+        mime = MIME_OVERRIDES.get(file_path.suffix.lower()) or mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+        start = time.perf_counter()
         try:
-            suffix = os.path.splitext(audio_file_path)[1].lower()
-            content_type = MIME_OVERRIDES.get(suffix) or mimetypes.guess_type(audio_file_path)[0] or "application/octet-stream"
-            with open(audio_file_path, "rb") as f:
-                files = {"file": (os.path.basename(audio_file_path), f, content_type)}
-                data = {
-                    "model": "saaras:v3",
-                    "mode": "translate",
-                    "language_code": language_code,
-                    "prompt": "",
-                }
-                headers = {"api-subscription-key": api_key}
-                logger.info("Sending audio file to Sarvam STT with content type: %s", content_type)
-                response = requests.post(url, headers=headers, files=files, data=data, timeout=120)
-                
-            if response.status_code == 200:
-                payload = response.json()
-                transcript = (payload.get("transcript") or "").strip()
-                detected_language = payload.get("language_code")
-                if transcript:
-                    logger.info(
-                        "Sarvam STT succeeded%s",
-                        f" (detected language: {detected_language})" if detected_language else "",
-                    )
-                return {
-                    "transcript": transcript,
-                    "language_code": self.normalize_language_code(detected_language),
-                }
-            else:
-                logger.error("Sarvam STT failed: %s", response.text)
-                return {"transcript": "", "language_code": "en-IN"}
-        except Exception as e:
-            logger.error("Sarvam STT Exception: %s", e)
-            return {"transcript": "", "language_code": "en-IN"}
-
-    def translate_text(
-        self,
-        text: str,
-        target_language_code: str,
-        source_language_code: str = "auto",
-        mode: str = "modern-colloquial",
-    ) -> dict[str, str]:
-        api_key = self._refresh_api_key()
-        normalized_text = re.sub(r"\s+", " ", (text or "").strip())
-        if not normalized_text:
-            return {
-                "translated_text": "",
-                "source_language_code": self.normalize_language_code(source_language_code),
-            }
-        if not api_key:
-            return {
-                "translated_text": normalized_text,
-                "source_language_code": self.normalize_language_code(source_language_code),
-            }
-
-        url = f"{self.base_url}/translate"
-        try:
-            response = self._post_json(
-                "/translate",
-                payload={
-                    "input": normalized_text[:2000],
-                    "source_language_code": source_language_code,
-                    "target_language_code": target_language_code,
-                    "mode": mode,
-                    "model": "mayura:v1",
-                },
-                timeout=120,
-            )
+            with file_path.open("rb") as source:
+                settings = get_settings()
+                response = requests.post(f"{self.base_url}{settings.sarvam_stt_endpoint}",
+                    headers={"api-subscription-key": api_key},
+                    files={"file": (file_path.name, source, mime)},
+                    # Keep spoken-language text, then translate once in orchestration.
+                    data={"model": settings.sarvam_stt_model, "mode": "transcribe", "language_code": language_code},
+                    timeout=(5, settings.external_timeout_seconds), allow_redirects=False)
             if response.status_code != 200:
-                logger.error("Sarvam translation failed: %s", response.text)
-                return {
-                    "translated_text": normalized_text,
-                    "source_language_code": self.normalize_language_code(source_language_code),
-                }
+                raise ServiceError("stt", "Audio transcription failed. Please try text or a shorter recording.")
+            body = response.json()
+            transcript = (body.get("transcript") or "").strip()
+            if not transcript:
+                raise ServiceError("stt", "No speech could be transcribed from this recording.")
+            detected = body.get("language_code")
+            if not detected:
+                raise ServiceError("stt", "The transcription service did not identify the spoken language.")
+            return {"transcript": transcript, "language_code": self.normalize_language_code(detected)}
+        except ServiceError:
+            raise
+        except (requests.RequestException, OSError, ValueError, TypeError, AttributeError):
+            raise ServiceError("stt", "The transcription service could not process this recording.") from None
+        finally:
+            logger.info("provider_stage", extra={"stage": "stt", "duration_ms": round((time.perf_counter()-start)*1000, 2)})
 
-            payload = response.json()
-            return {
-                "translated_text": (payload.get("translated_text") or normalized_text).strip(),
-                "source_language_code": self.normalize_language_code(payload.get("source_language_code")),
-            }
-        except Exception as exc:
-            logger.error("Sarvam translation exception: %s", exc)
-            return {
-                "translated_text": normalized_text,
-                "source_language_code": self.normalize_language_code(source_language_code),
-            }
+    def translate_text(self, text: str, target_language_code: str, source_language_code: str = "auto",
+                       mode: str | None = None) -> dict[str, str]:
+        text = (text or "").strip()
+        if not text:
+            return {"translated_text": "", "source_language_code": self.normalize_language_code(source_language_code)}
+        if source_language_code == target_language_code:
+            return {"translated_text": text, "source_language_code": self.normalize_language_code(source_language_code)}
+        settings = get_settings()
+        pieces = self._split_tts_segments(text, max_chars=1000)
+        translated = []
+        detected = source_language_code
+        for piece in pieces:
+            body = self._json_request("translation", settings.sarvam_translation_endpoint, {
+                "input": piece, "source_language_code": source_language_code,
+                "target_language_code": target_language_code, "mode": mode or settings.sarvam_translation_mode, "model": settings.sarvam_translation_model})
+            value = (body.get("translated_text") or "").strip()
+            if not value:
+                raise ServiceError("translation", "Translation returned no usable text.")
+            if source_language_code == "auto":
+                language = body.get("source_language_code")
+                if not language:
+                    raise ServiceError("translation", "Translation did not identify the input language.")
+                detected = language
+            translated.append(value)
+        return {"translated_text": " ".join(translated), "source_language_code": self.normalize_language_code(detected)}
 
-    def text_to_speech_bytes(self, text: str, language_code: str = "en-IN", speaker: str = "shubh") -> bytes:
-        """Generates WAV audio bytes from text."""
-        api_key = self._refresh_api_key()
-        if not api_key:
-            logger.info("Mock TTS: returning a short silent WAV clip.")
-            return self._build_silence_wav()
-            
-        segments = self._split_tts_segments(text=text, max_chars=500)
+    def text_to_speech_bytes(self, text: str, language_code: str = "en-IN", speaker: str | None = None) -> bytes:
+        self._refresh_api_key()
+        settings = get_settings()
+        language_code = self.normalize_language_code(language_code)
+        if len(text) > settings.max_tts_chars:
+            raise ServiceError("tts", "Text is too long for audio playback.", 413)
+        segments = self._split_tts_segments(text)
         if not segments:
-            return b""
-        
-        try:
-            merged_batches: list[bytes] = []
-            segment_batches = self._chunk_batches(segments, batch_size=3)
+            raise ServiceError("tts", "Text is required for speech generation.", 400)
+        audio = []
+        for batch in self._chunk_batches(segments):
+            body = self._json_request("tts", settings.sarvam_tts_endpoint, {
+                "inputs": batch, "target_language_code": language_code, "speaker": speaker or settings.sarvam_tts_speaker,
+                "pace": settings.sarvam_tts_pace, "speech_sample_rate": settings.sarvam_tts_sample_rate,
+                "enable_preprocessing": True, "model": settings.sarvam_tts_model})
+            chunks = body.get("audios")
+            if not isinstance(chunks, list) or len(chunks) != len(batch):
+                raise ServiceError("tts", "The speech service returned incomplete audio.")
+            try:
+                audio.extend(base64.b64decode(chunk, validate=True) for chunk in chunks)
+            except (binascii.Error, TypeError, ValueError):
+                raise ServiceError("tts", "The speech service returned invalid audio.") from None
+        return self._merge_wav_chunks(audio)
 
-            for batch_index, segment_batch in enumerate(segment_batches, start=1):
-                payload = {
-                    "inputs": segment_batch,
-                    "target_language_code": language_code,
-                    "speaker": speaker,
-                    "pace": 1.0,
-                    "speech_sample_rate": 24000,
-                    "enable_preprocessing": True,
-                    "model": "bulbul:v3"
-                }
-                response = self._post_json("/text-to-speech", payload=payload, timeout=120)
-                if response.status_code != 200:
-                    logger.error("Sarvam TTS failed: %s", response.text)
-                    return b""
-
-                response_payload = response.json()
-                audio_chunks = response_payload.get("audios", [])
-                if not audio_chunks:
-                    logger.error("Sarvam TTS returned no audio chunks for batch %s.", batch_index)
-                    return b""
-
-                decoded_chunks = [base64.b64decode(audio_chunk) for audio_chunk in audio_chunks if audio_chunk]
-                merged_batches.append(self._merge_wav_chunks(decoded_chunks))
-
-            logger.info(
-                "Sarvam TTS succeeded for %s segment(s) across %s batch(es).",
-                len(segments),
-                len(segment_batches),
-            )
-            return self._merge_wav_chunks(merged_batches)
-        except Exception as e:
-            logger.error("Sarvam TTS Exception: %s", e)
-            return b""
-
-    def text_to_speech(self, text: str, output_file_path: str, language_code: str = "en-IN", speaker: str = "shubh"):
-        """Backward-compatible file writer around byte generation."""
-        audio_bytes = self.text_to_speech_bytes(text=text, language_code=language_code, speaker=speaker)
-        with open(output_file_path, "wb") as f:
-            f.write(audio_bytes)
+    def text_to_speech(self, text: str, output_file_path: str, language_code: str = "en-IN", speaker: str | None = None):
+        audio = self.text_to_speech_bytes(text, language_code, speaker)
+        Path(output_file_path).write_bytes(audio)
         return output_file_path
+
 
 sarvam_client = SarvamAIClient()

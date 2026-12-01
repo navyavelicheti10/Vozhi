@@ -1,3 +1,5 @@
+> Historical reference: this describes an earlier revision. Current architecture, measured results and limitations are documented in README.md and docs/VOZHI_TECHNICAL_AUDIT.md.
+
 # Scrape, DB, Qdrant, and Graph Store Report
 
 ## Summary

@@ -4,7 +4,9 @@ import os
 import re
 from typing import Any, Dict, List
 
-from sentence_transformers import SentenceTransformer
+
+from govassist.observability import measure
+from govassist.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -208,28 +210,37 @@ def load_schemes(file_path: str) -> List[Dict[str, Any]]:
 class EmbeddingService:
     """Handles text embeddings using the BGE model."""
 
-    def __init__(self, model_name: str = "BAAI/bge-small-en-v1.5") -> None:
-        self.model_name = model_name
-        logger.info("Loading embedding model: %s", model_name)
-        self.model = SentenceTransformer(model_name)
+    def __init__(self, model_name: str | None = None) -> None:
+        settings = get_settings()
+        self.model_name = model_name or settings.embedding_model
+        logger.info("Loading embedding model: %s", self.model_name)
+        from sentence_transformers import SentenceTransformer
+
+        with measure("embedding_model_load"):
+            self.model = SentenceTransformer(self.model_name,
+                local_files_only=settings.embedding_local_files_only,
+                cache_folder=str(settings.embedding_cache_dir) if settings.embedding_cache_dir else None)
 
     @property
     def vector_size(self) -> int:
-        return self.model.get_sentence_embedding_dimension()
+        dimension_method = getattr(self.model, "get_embedding_dimension", None)
+        return dimension_method() if dimension_method else self.model.get_sentence_embedding_dimension()
 
     def embed_texts(self, texts: List[str]) -> List[List[float]]:
-        vectors = self.model.encode(
-            texts,
-            normalize_embeddings=True,
-            show_progress_bar=True,
-        )
+        with measure("embedding"):
+            vectors = self.model.encode(
+                texts,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
         return vectors.tolist()
 
     def embed_query(self, query: str) -> List[float]:
         query_text = BGE_QUERY_PREFIX + clean_text(query)
-        vector = self.model.encode(
-            query_text,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-        )
+        with measure("embedding"):
+            vector = self.model.encode(
+                query_text,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
         return vector.tolist()

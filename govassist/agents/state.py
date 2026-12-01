@@ -33,3 +33,8 @@ class AgentState(TypedDict, total=False):
     confidence_score: float     # 0.0 – 1.0 retrieval confidence
     citations: List[str]        # scheme names cited
     sources: List[Dict[str, str]]  # [{title, url}] for official links
+
+    retrieval_metadata: Dict[str, Any]
+    warnings: List[str]
+    eligibility_results: List[Dict[str, Any]]
+    profile_enabled: bool

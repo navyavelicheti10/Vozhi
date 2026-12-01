@@ -5,9 +5,9 @@ This module remains in the repo as reference code.
 """
 
 import logging
-import os
 from typing import Dict, List
 
+from govassist.config import get_settings
 from govassist.integrations.sarvam import sarvam_client
 
 logger = logging.getLogger(__name__)
@@ -43,9 +43,9 @@ def format_scheme_context(scheme: Dict) -> str:
 class SarvamLLMClient:
     """Wraps the Sarvam chat completion API for answer generation."""
 
-    def __init__(self, model_name: str = "sarvam-m", api_key: str | None = None) -> None:
-        self.model_name = os.getenv("SARVAM_CHAT_MODEL", model_name)
-        self.api_key = api_key or os.getenv("SARVAM_API_KEY")
+    def __init__(self, model_name: str | None = None, api_key: str | None = None) -> None:
+        self.model_name = model_name or get_settings().sarvam_chat_model
+        self.api_key = api_key or get_settings().sarvam_api_key
         if not self.api_key:
             raise ValueError("SARVAM_API_KEY is missing. Add it to your .env file.")
 

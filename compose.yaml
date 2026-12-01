@@ -1,0 +1,80 @@
+name: vozhi
+services:
+  backend:
+    build:
+      context: .
+      target: ${BACKEND_BUILD_TARGET:-core}
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATA_DIR: /app/data
+      CHAT_DB_PATH: /app/data/chat_history.db
+      SCHEMES_DB_PATH: /app/data/schemes.db
+      SCHEMES_FILE: /app/data/raw/scheme.json
+      TEMP_DIR: /app/temp_uploads
+      QDRANT_MODE: server
+      QDRANT_URL: ${DOCKER_QDRANT_URL:-http://qdrant:6333}
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-schemes}
+      RETRIEVER_TYPE: ${RETRIEVER_TYPE:-keyword}
+      SARVAM_API_KEY: ${SARVAM_API_KEY:-}
+      SARVAM_CHAT_MODEL: ${SARVAM_CHAT_MODEL:-sarvam-105b}
+      API_TOKEN: ${API_TOKEN:-}
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_WHATSAPP_NUMBER: ${TWILIO_WHATSAPP_NUMBER:-whatsapp:+14155238886}
+      TWILIO_WEBHOOK_URL: ${TWILIO_WEBHOOK_URL:-}
+      TWILIO_MEDIA_HOSTS: ${TWILIO_MEDIA_HOSTS:-api.twilio.com}
+      HF_HOME: /app/models
+      OMP_NUM_THREADS: "2"
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    volumes:
+      - app_data:/app/data
+      - model_cache:/app/models
+    tmpfs:
+      - /app/temp_uploads:uid=10001,gid=10001,mode=0700
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 120s
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        BACKEND_INTERNAL_URL: ${DOCKER_BACKEND_INTERNAL_URL:-http://backend:8000}
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-}
+        NEXT_PUBLIC_WHATSAPP_NUMBER: ${NEXT_PUBLIC_WHATSAPP_NUMBER:-}
+        NEXT_PUBLIC_WHATSAPP_JOIN_CODE: ${NEXT_PUBLIC_WHATSAPP_JOIN_CODE:-}
+        NEXT_PUBLIC_WHATSAPP_BASE_URL: ${NEXT_PUBLIC_WHATSAPP_BASE_URL:-https://wa.me}
+        NEXT_PUBLIC_REQUEST_TIMEOUT_MS: ${NEXT_PUBLIC_REQUEST_TIMEOUT_MS:-180000}
+        NEXT_PUBLIC_API_TIMEOUT_MS: ${NEXT_PUBLIC_API_TIMEOUT_MS:-30000}
+        NEXT_PUBLIC_RECORDING_MAX_MS: ${NEXT_PUBLIC_RECORDING_MAX_MS:-120000}
+        NEXT_PUBLIC_MAX_UPLOAD_BYTES: ${NEXT_PUBLIC_MAX_UPLOAD_BYTES:-10485760}
+        NEXT_PUBLIC_STREAM_MAX_BYTES: ${NEXT_PUBLIC_STREAM_MAX_BYTES:-4194304}
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+  qdrant:
+    image: qdrant/qdrant:v1.17.1@sha256:94728574965d17c6485dd361aa3c0818b325b9016dac5ea6afec7b4b2700865f
+    volumes:
+      - vector_data:/qdrant/storage
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "bash -ec 'exec 3<>/dev/tcp/127.0.0.1/6333; printf \"GET /readyz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3; IFS= read -r line <&3; [[ \"$$line\" == *\"200\"* ]]'"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+volumes:
+  app_data:
+  model_cache:
+  vector_data:

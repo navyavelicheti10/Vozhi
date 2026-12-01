@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from govassist.config import get_settings
 from govassist.rag.embeddings import EmbeddingService, infer_tags_from_text, load_schemes
 from govassist.rag.llm import SarvamLLMClient
 from govassist.rag.vector_store import QdrantManager
@@ -52,11 +53,11 @@ def resolve_data_file() -> str:
 class GovernmentSchemesRAG:
     def __init__(
         self,
-        collection_name: str = "schemes",
-        embedding_model: str = "BAAI/bge-small-en-v1.5",
-        llm_model: str = "sarvam-m",
+        collection_name: str | None = None,
+        embedding_model: str | None = None,
+        llm_model: str | None = None,
     ) -> None:
-        self.embedding_service = EmbeddingService(model_name=embedding_model)
+        self.embedding_service = EmbeddingService(model_name=embedding_model or get_settings().embedding_model)
         self.qdrant = QdrantManager(collection_name=collection_name)
         self.llm = SarvamLLMClient(model_name=llm_model)
         self.checkpointer = FileCheckpointer()

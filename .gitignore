@@ -3,10 +3,16 @@
 .env.*
 !.env.example
 .python-version
+.aws/
+*.pem
+*.key
+*.p12
+*.pfx
 
 # Python
 __pycache__/
 *.pyc
+*.pyo
 .codex/
 .vscode/
 .idea/
@@ -17,5 +23,36 @@ qdrant_data/
 tmp_qdrant_test/
 temp_uploads/
 *.db
+*.db-*
 *.sqlite
+*.sqlite-*
 *.sqlite3
+*.sqlite3-*
+.venv/
+.pytest_cache/
+*.egg-info/
+.ruff_cache/
+.mypy_cache/
+.session_signing_key
+data/models/
+models/
+
+# Dependencies, build output, and local caches
+node_modules/
+/build/
+/dist/
+.cache/
+
+# Logs, coverage, and generated test reports
+*.log
+*.log.*
+.coverage
+.coverage.*
+htmlcov/
+coverage/
+test-results/
+playwright-report/
+junit*.xml
+
+# Operating system metadata
+.DS_Store

@@ -1,3 +1,5 @@
+> Historical reference: this describes an earlier revision. Current architecture, measured results and limitations are documented in README.md and docs/VOZHI_TECHNICAL_AUDIT.md.
+
 # GovAssist-RAG: Complete System Architecture & Data Flow
 
 ## 🎯 System Overview

@@ -1,14 +1,14 @@
-import os
-
 import uvicorn
 
-from govassist.api.app import app
+from govassist.api.app import app as app
+from govassist.config import get_settings
 
 
 if __name__ == "__main__":
+    settings = get_settings()
     uvicorn.run(
         "govassist.api.app:app",
-        host=os.getenv("API_HOST", "127.0.0.1"),
-        port=int(os.getenv("API_PORT", "8000")),
-        reload=os.getenv("API_RELOAD", "false").lower() == "true",
+        host=settings.api_host,
+        port=settings.api_port,
+        reload=settings.api_reload,
     )

@@ -1,62 +1,67 @@
+"""FastAPI delivery adapters over the shared LangGraph workflow."""
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
 import os
-import shutil
-import subprocess
-import sys
-import json
+import re
+import secrets
+import tempfile
+import time
+import uuid
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
-from langchain_core.messages import HumanMessage
-from pydantic import BaseModel
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from langchain_core.messages import AIMessage, HumanMessage
+from pydantic import BaseModel, Field, ValidationError
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from govassist.agents.graph import govassist_graph
-from govassist.api.db import delete_session, get_all_sessions, get_session, init_db as init_chat_db, save_session
+from govassist.beneficiary import BeneficiaryProfile, extract_profile
+from govassist.api import db
 from govassist.api.db_utils import init_db as init_schemes_db
-from govassist.config import load_env_file
+from govassist.config import get_settings
+from govassist.errors import ServiceError
 from govassist.integrations.sarvam import sarvam_client
+from govassist.observability import measure, metrics_snapshot, request_id
 
-load_env_file()
-
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO"),
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
+logging.basicConfig(level=get_settings().log_level, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger(__name__)
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-TEMP_DIR = PROJECT_ROOT / "temp_uploads"
-
-TEXT_MIME_TYPES = {"application/json"}
 DOCUMENT_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif"}
-AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac"}
-
-
-def _allowed_origins() -> list[str]:
-    raw_value = os.getenv("CORS_ALLOW_ORIGINS", "")
-    origins = [origin.strip() for origin in raw_value.split(",") if origin.strip()]
-    if origins:
-        return origins
-    return [
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ]
-
-
-class SaveSessionRequest(BaseModel):
-    session_id: str
-    title: str
-    messages: list
+AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac", ".webm"}
+SESSION_PATTERN = r"^[A-Za-z0-9_-]{1,128}$"
+COOKIE_NAME = "vozhi_visitor"
+_signing_key = None
+_rate_buckets = OrderedDict()
 
 
 class ChatJsonRequest(BaseModel):
-    query: str
-    session_id: Optional[str] = None
+    query: str = Field(max_length=get_settings().max_query_chars)
+    session_id: str | None = Field(default=None, pattern=SESSION_PATTERN)
+
+
+class SaveSessionRequest(BaseModel):
+    session_id: str = Field(pattern=SESSION_PATTERN)
+    title: str = Field(max_length=200)
+    messages: list[dict[str, Any]] = Field(max_length=get_settings().session_max_messages)
+
+
+class ProfileRequest(BaseModel):
+    opt_in: Literal[True]
+    profile: BeneficiaryProfile
+
+
+class TTSRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=get_settings().max_tts_chars)
+    language_code: str = Field(default="en-IN", max_length=16)
+    speaker: str | None = Field(default=None, pattern=r"^[a-zA-Z_-]{1,40}$")
 
 
 class ParsedChatRequest(BaseModel):
@@ -65,669 +70,563 @@ class ParsedChatRequest(BaseModel):
     query_text: str
     raw_query: str = ""
     transcribed_text: str = ""
-    uploaded_document_path: Optional[Path] = None
-    uploaded_audio_path: Optional[Path] = None
+    uploaded_document_path: Path | None = None
+    uploaded_audio_path: Path | None = None
     uploaded_document_name: str = ""
     query_language_code: str = "en-IN"
     response_language_code: str = "en-IN"
 
 
-class TTSRequest(BaseModel):
-    text: str
-    language_code: str = "en-IN"
-    speaker: str = "shubh"
+def _cookie_key():
+    global _signing_key
+    if _signing_key is None:
+        path = get_settings().data_dir / ".session_signing_key"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as target:
+                target.write(secrets.token_bytes(32))
+        except FileExistsError:
+            pass
+        _signing_key = path.read_bytes()
+        if len(_signing_key) != 32:
+            raise RuntimeError("Invalid session signing key")
+    return _signing_key
 
 
-def _ensure_temp_dir() -> None:
-    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+def _sign_visitor(visitor):
+    return visitor + "." + hmac.new(_cookie_key(), visitor.encode(), hashlib.sha256).hexdigest()
 
 
-def _detect_input_type(upload_file: UploadFile | None) -> str:
-    if upload_file is None:
-        return "text"
-
-    suffix = Path(upload_file.filename or "").suffix.lower()
-    content_type = (upload_file.content_type or "").lower()
-
-    if content_type.startswith("audio/") or suffix in AUDIO_SUFFIXES:
-        return "audio"
-    if content_type.startswith("image/") or suffix == ".pdf" or suffix in DOCUMENT_SUFFIXES:
-        return "document"
-
-    raise HTTPException(status_code=400, detail="Unsupported file type. Use audio or image/pdf documents.")
+def _visitor_owner(request):
+    signed = request.cookies.get(COOKIE_NAME, "")
+    visitor, _, signature = signed.partition(".")
+    if re.fullmatch(r"[a-f0-9]{32}", visitor) and hmac.compare_digest(_sign_visitor(visitor), signed):
+        return visitor, False
+    return uuid.uuid4().hex, True
 
 
-def _combine_query_inputs(*values: str) -> str:
-    normalized = [value.strip() for value in values if value and value.strip()]
-    return "\n".join(normalized)
-
-
-async def _persist_upload(upload_file: UploadFile, session_id: str) -> Path:
-    _ensure_temp_dir()
-    suffix = Path(upload_file.filename or "").suffix
-    safe_name = f"{session_id}_{upload_file.filename or 'upload'}".replace("/", "_")
-    file_path = TEMP_DIR / safe_name
-    if suffix and file_path.suffix != suffix:
-        file_path = file_path.with_suffix(suffix)
-
-    with file_path.open("wb") as target:
-        shutil.copyfileobj(upload_file.file, target)
-
-    return file_path
-
-
-def _build_state(
-    input_type: str,
-    query_text: str,
-    session_id: str,
-    uploaded_file_path: Optional[Path] = None,
-    transcribed_text: str = "",
-    raw_query: str = "",
-    query_language_code: str = "en-IN",
-    response_language_code: str = "en-IN",
-) -> dict[str, Any]:
-    initial_message = query_text or "Process the uploaded document and retrieve relevant government schemes."
-    return {
-        "messages": [HumanMessage(content=initial_message)],
-        "input_type": input_type,
-        "raw_query": raw_query or query_text,
-        "current_query": query_text,
-        "transcribed_text": transcribed_text,
-        "uploaded_file_path": str(uploaded_file_path) if uploaded_file_path else None,
-        "query_language_code": query_language_code,
-        "response_language_code": response_language_code,
-        "user_profile": {},
-        "documents_extracted": {},
-        "route": "",
-        "retrieved_schemes": [],
-        "synergy_schemes": [],
-        "rag_completed": False,
-        "final_package": "",
-        "confidence_score": 0.0,
-        "citations": [],
-        "sources": [],
-    }
-
-
-def _format_chat_response(session_id: str, state: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "session_id": session_id,
-        "input_type": state.get("input_type"),
-        "query": state.get("current_query") or state.get("raw_query", ""),
-        "raw_query": state.get("raw_query", ""),
-        "transcribed_text": state.get("transcribed_text", ""),
-        "query_language_code": state.get("query_language_code", "en-IN"),
-        "response_language_code": state.get("response_language_code", "en-IN"),
-        "answer": state.get("final_package", ""),
-        "confidence": state.get("confidence_score", 0.0),
-        "matches": state.get("retrieved_schemes", []),
-        "synergy_schemes": state.get("synergy_schemes", []),
-        "documents_extracted": state.get("documents_extracted", {}),
-        "citations": state.get("citations", []),
-        "sources": state.get("sources", []),
-    }
-
-
-def _iter_answer_chunks(answer: str, chunk_size: int = 120) -> list[str]:
-    normalized = (answer or "").strip()
-    if not normalized:
-        return []
-
-    words = normalized.split()
-    chunks: list[str] = []
-    current = ""
-    for word in words:
-        candidate = f"{current} {word}".strip()
-        if len(candidate) <= chunk_size:
-            current = candidate
-            continue
-        if current:
-            chunks.append(current + " ")
-        current = word
-
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-async def _parse_chat_request(request: Request) -> ParsedChatRequest:
-    content_type = (request.headers.get("content-type") or "").lower()
-    session_id = "default-session"
-    query_text = ""
-    raw_query = ""
-    transcribed_text = ""
-    uploaded_file_path: Path | None = None
-    uploaded_document_path: Path | None = None
-    uploaded_audio_path: Path | None = None
-    uploaded_document_name = ""
-    query_language_code = "en-IN"
-    response_language_code = "en-IN"
-    input_type = "text"
-
-    try:
-        if any(text_type in content_type for text_type in TEXT_MIME_TYPES):
-            payload = ChatJsonRequest.model_validate(await request.json())
-            session_id = payload.session_id or session_id
-            raw_query = payload.query.strip()
-            query_text = raw_query
-            input_type = "text"
-        elif "multipart/form-data" in content_type:
-            form = await request.form()
-            session_id = str(form.get("session_id") or session_id)
-            raw_query = _combine_query_inputs(
-                str(form.get("query") or "").strip(),
-                str(form.get("text") or "").strip(),
-            )
-            query_text = raw_query
-            primary_file = form.get("file")
-            secondary_audio = form.get("audio_file") or form.get("voice_file")
-
-            if primary_file is None and secondary_audio is None:
-                raise HTTPException(status_code=400, detail="Multipart chat requests require a document or audio file.")
-
-            primary_type = _detect_input_type(primary_file) if primary_file is not None else ""
-            secondary_type = _detect_input_type(secondary_audio) if secondary_audio is not None else ""
-
-            if primary_type == "document":
-                uploaded_document_path = await _persist_upload(primary_file, session_id)
-                uploaded_document_name = primary_file.filename or uploaded_document_path.name
-            elif primary_type == "audio":
-                uploaded_audio_path = await _persist_upload(primary_file, session_id)
-            elif primary_file is not None:
-                raise HTTPException(status_code=400, detail="Unsupported primary upload type.")
-
-            if secondary_type == "audio":
-                uploaded_audio_path = await _persist_upload(secondary_audio, session_id)
-            elif secondary_audio is not None:
-                raise HTTPException(status_code=400, detail="The extra upload must be an audio file.")
-
-            if uploaded_document_path is not None:
-                uploaded_file_path = uploaded_document_path
-                input_type = "document"
-            elif uploaded_audio_path is not None:
-                uploaded_file_path = uploaded_audio_path
-                input_type = "audio"
-        else:
-            raise HTTPException(
-                status_code=415,
-                detail="Unsupported content type. Use application/json for text or multipart/form-data for files.",
-            )
-
-        if uploaded_audio_path is not None:
-            stt_payload = sarvam_client.speech_to_text_with_metadata(str(uploaded_audio_path))
-            transcribed_text = stt_payload.get("transcript", "").strip()
-            if not transcribed_text:
-                raise HTTPException(status_code=502, detail="Audio transcription failed.")
-            query_language_code = stt_payload.get("language_code", "en-IN")
-            response_language_code = query_language_code
-            raw_query = _combine_query_inputs(raw_query, transcribed_text)
-            if query_language_code != "en-IN":
-                translated = sarvam_client.translate_text(
-                    text=transcribed_text,
-                    source_language_code=query_language_code,
-                    target_language_code="en-IN",
-                )
-                translated_stt = translated.get("translated_text", transcribed_text).strip() or transcribed_text
-            else:
-                translated_stt = transcribed_text
-            query_text = _combine_query_inputs(query_text, translated_stt)
-        elif query_text:
-            translated = sarvam_client.translate_text(
-                text=query_text,
-                source_language_code="auto",
-                target_language_code="en-IN",
-            )
-            query_language_code = translated.get("source_language_code", "en-IN")
-            response_language_code = query_language_code
-            if query_language_code != "en-IN":
-                query_text = translated.get("translated_text", query_text).strip() or query_text
-    except Exception:
-        for temp_path in (uploaded_document_path, uploaded_audio_path, uploaded_file_path):
-            if temp_path and temp_path.exists():
-                temp_path.unlink(missing_ok=True)
-        raise
-
-    return ParsedChatRequest(
-        session_id=session_id,
-        input_type=input_type,
-        query_text=query_text,
-        raw_query=raw_query,
-        transcribed_text=transcribed_text,
-        uploaded_document_path=uploaded_document_path,
-        uploaded_audio_path=uploaded_audio_path,
-        uploaded_document_name=uploaded_document_name,
-        query_language_code=query_language_code,
-        response_language_code=response_language_code,
-    )
+def _safe_error(category, message, status=500):
+    return JSONResponse(status_code=status, content={"detail": message, "error": {"category": category, "request_id": request_id.get()}})
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    logger.info("Starting GovAssist API")
-    init_chat_db()
+    db.init_db()
     init_schemes_db()
-    _ensure_temp_dir()
+    get_settings().temp_dir.mkdir(parents=True, exist_ok=True)
+    _cookie_key()
     yield
-    logger.info("Stopping GovAssist API")
 
 
-app = FastAPI(
-    title="GovAssist API",
-    description="Minimal multimodal multi-agent RAG backend for government schemes.",
-    version="2.0.0",
-    lifespan=lifespan,
-)
+app = FastAPI(title="Vozhi API", version="3.0.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=list(get_settings().cors_allow_origins),
+                   allow_credentials=True, allow_methods=["GET", "POST", "DELETE"],
+                   allow_headers=["Content-Type", "Authorization", "X-Request-ID"])
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_allowed_origins(),
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    rid = uuid.uuid4().hex
+    token = request_id.set(rid)
+    cookie_needed = False
+    try:
+        settings = get_settings()
+        origin = request.headers.get("origin")
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and origin and origin not in settings.cors_allow_origins:
+            return _safe_error("origin", "Request origin is not allowed.", 403)
+        protected = request.url.path.startswith(("/api/", "/chat", "/tts", "/scrape"))
+        authorization = request.headers.get("authorization", "")
+        if protected:
+            if authorization:
+                if not settings.api_token or not hmac.compare_digest(authorization, f"Bearer {settings.api_token}"):
+                    return _safe_error("authentication", "The API bearer token is invalid.", 401)
+                owner = "installation"
+            else:
+                owner, cookie_needed = _visitor_owner(request)
+            request.state.owner_id = owner
+            # Bound total resident limiter state; use peer address, not arbitrary forwarded headers/cookies.
+            peer = request.client.host if request.client else "unknown"
+            now = time.monotonic()
+            bucket = _rate_buckets.setdefault(peer, deque())
+            _rate_buckets.move_to_end(peer)
+            while bucket and bucket[0] < now - 60:
+                bucket.popleft()
+            if len(bucket) >= settings.rate_limit_per_minute:
+                return _safe_error("rate_limit", "Too many requests. Please try again shortly.", 429)
+            bucket.append(now)
+            while len(_rate_buckets) > 10000:
+                _rate_buckets.popitem(last=False)
+        # Enforce a streaming body limit before multipart parsing, including absent/chunked Content-Length.
+        if request.method == "POST":
+            limit = settings.max_upload_bytes * 2 + settings.max_query_chars * 4 + 65536
+            if int(request.headers.get("content-length", "0")) > limit:
+                return _safe_error("upload", "Request exceeds the upload size limit.", 413)
+            original_receive = request._receive
+            total = 0
+            async def bounded_receive():
+                nonlocal total
+                message = await original_receive()
+                total += len(message.get("body", b""))
+                if total > limit:
+                    raise ServiceError("upload", "Request exceeds the upload size limit.", 413)
+                return message
+            request._receive = bounded_receive
+        with measure("http_response_headers"):
+            response = await call_next(request)
+        response.headers["X-Request-ID"] = rid
+        if cookie_needed:
+            response.set_cookie(COOKIE_NAME, _sign_visitor(request.state.owner_id), httponly=True,
+                                secure=settings.cookie_secure, samesite="lax", max_age=60*60*24*365)
+        return response
+    except ServiceError as exc:
+        return _safe_error(exc.category, exc.message, exc.status_code)
+    finally:
+        request_id.reset(token)
+
+
+@app.exception_handler(ServiceError)
+async def service_error_handler(_: Request, exc: ServiceError):
+    return _safe_error(exc.category, exc.message, exc.status_code)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(_: Request, exc: RequestValidationError):
+    # Pydantic's default error input may include personal details.
+    return _safe_error("validation", "Invalid request fields or limits.", 422)
+
+
+@app.exception_handler(Exception)
+async def unexpected_error_handler(_: Request, exc: Exception):
+    logger.error("request_failed category=%s", type(exc).__name__)
+    return _safe_error("internal", "The request could not be completed. Please try again.", 500)
+
+
+def _require_session(request, session_id, create=False):
+    if not re.fullmatch(SESSION_PATTERN, session_id):
+        raise HTTPException(422, "Invalid session ID.")
+    owner = request.state.owner_id
+    if create:
+        if not db.claim_session(session_id, owner):
+            raise HTTPException(404, "Session not found.")
+    elif not db.owns_session(session_id, owner):
+        raise HTTPException(404, "Session not found.")
+
+
+def _require_admin(request):
+    token = get_settings().api_token
+    if not token or not hmac.compare_digest(request.headers.get("authorization", ""), f"Bearer {token}"):
+        raise HTTPException(403, "Configure and provide the API bearer token for administrative operations.")
 
 
 @app.get("/health")
-def health_check() -> dict[str, str]:
+def health_check():
     return {"status": "ok"}
 
 
-@app.get("/", include_in_schema=False)
-def serve_root() -> HTMLResponse:
-    return HTMLResponse(
-        """
-        <!doctype html>
-        <html lang="en">
-          <head>
-            <meta charset="utf-8" />
-            <meta name="viewport" content="width=device-width, initial-scale=1" />
-            <title>GovAssist API</title>
-            <style>
-              body { font-family: Arial, sans-serif; margin: 0; background: #f5f5f4; color: #18181b; }
-              .wrap { max-width: 760px; margin: 48px auto; padding: 0 20px; }
-              .card { background: white; border: 1px solid #e4e4e7; border-radius: 16px; padding: 24px; }
-              h1 { margin: 0 0 8px; }
-              p, li { line-height: 1.5; }
-              code { background: #f4f4f5; padding: 2px 6px; border-radius: 6px; }
-              a { color: #2563eb; text-decoration: none; }
-            </style>
-          </head>
-          <body>
-            <div class="wrap">
-              <div class="card">
-                <h1>GovAssist API</h1>
-                <p>This backend serves the GovAssist orchestration and chat APIs.</p>
-                <p>The active web UI is the Next.js app in <code>frontend/</code>, typically run on <code>http://localhost:3000</code> during development.</p>
-                <ul>
-                  <li><a href="/docs">Open API Docs</a></li>
-                  <li><a href="/health">Health Check</a></li>
-                  <li><code>POST /chat</code> for blocking text/audio/document chat</li>
-                  <li><code>POST /chat/stream</code> for streamed text/audio/document chat</li>
-                </ul>
-              </div>
-            </div>
-          </body>
-        </html>
-        """
-    )
+@app.get("/health/ready")
+def readiness():
+    try:
+        db.get_all_sessions()
+        return {"status": "ready", "chat_storage": "ok", "retriever": get_settings().retriever_type,
+                "generation_configured": bool(get_settings().sarvam_api_key)}
+    except Exception:
+        raise HTTPException(503, "Storage is unavailable.") from None
+
+
+@app.get("/api/metrics")
+def metrics(request: Request):
+    _require_admin(request)
+    return metrics_snapshot()
+
+
+@app.get("/", response_class=HTMLResponse)
+def serve_root():
+    return '<h1>Vozhi API</h1><p>Government scheme intelligence API. <a href="/docs">API documentation</a></p>'
 
 
 @app.get("/api/sessions")
-def api_get_sessions():
-    return get_all_sessions()
+def api_get_sessions(request: Request):
+    return db.get_owned_sessions(request.state.owner_id)
 
 
 @app.get("/api/sessions/{session_id}")
-def api_get_session(session_id: str):
-    messages = get_session(session_id)
+def api_get_session(session_id: str, request: Request):
+    _require_session(request, session_id)
+    messages = db.get_session(session_id)
     if messages is None:
-        raise HTTPException(status_code=404, detail="Session not found")
+        raise HTTPException(404, "Session not found.")
     return {"messages": messages}
 
 
 @app.post("/api/sessions")
-def api_save_session(req: SaveSessionRequest):
-    save_session(req.session_id, req.title, req.messages)
+def api_save_session(req: SaveSessionRequest, request: Request):
+    _require_session(request, req.session_id, create=True)
+    try:
+        with db.session_lock(req.session_id):
+            db.save_session(req.session_id, req.title, req.messages)
+    except ValueError:
+        raise HTTPException(409, "The session changed or the message payload is invalid. Reload before saving.") from None
     return {"status": "ok"}
 
 
 @app.delete("/api/sessions/{session_id}")
-def api_delete_session(session_id: str):
-    if not delete_session(session_id):
-        raise HTTPException(status_code=404, detail="Session not found")
+def api_delete_session(session_id: str, request: Request):
+    _require_session(request, session_id)
+    with db.session_lock(session_id):
+        if not db.delete_session(session_id):
+            raise HTTPException(404, "Session not found.")
     return {"status": "ok"}
+
+
+@app.get("/api/sessions/{session_id}/profile")
+def api_get_profile(session_id: str, request: Request):
+    _require_session(request, session_id)
+    return {"enabled": db.profile_enabled(session_id), "profile": db.get_profile(session_id)}
+
+
+@app.post("/api/sessions/{session_id}/profile")
+def api_set_profile(session_id: str, req: ProfileRequest, request: Request):
+    _require_session(request, session_id, create=True)
+    with db.session_lock(session_id):
+        db.save_profile(session_id, req.profile.model_dump(exclude_none=True))
+    return {"enabled": True, "profile": db.get_profile(session_id), "notice": "Only explicit self-reports are retained. Delete this profile to stop profile persistence."}
+
+
+@app.delete("/api/sessions/{session_id}/profile")
+def api_clear_profile(session_id: str, request: Request):
+    _require_session(request, session_id)
+    with db.session_lock(session_id):
+        db.clear_profile(session_id)
+    return {"enabled": False, "profile": {}}
+
+
+def _detect_input_type(file):
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix in DOCUMENT_SUFFIXES:
+        return "document"
+    if suffix in AUDIO_SUFFIXES:
+        return "audio"
+    raise HTTPException(415, "Unsupported upload. Use a PDF, supported image or audio file.")
+
+
+def _validate_signature(path, kind):
+    with path.open("rb") as source:
+        head = source.read(32)
+    suffix = path.suffix.lower()
+    if kind == "document":
+        if suffix == ".pdf":
+            if not head.startswith(b"%PDF-"):
+                raise HTTPException(422, "The uploaded file is not a valid PDF.")
+        else:
+            from PIL import Image
+            try:
+                with Image.open(path) as image:
+                    expected = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP", ".bmp": "BMP", ".tif": "TIFF", ".tiff": "TIFF"}
+                    if image.format != expected[suffix] or image.width * image.height > get_settings().max_image_pixels:
+                        raise ValueError("format or size")
+                    image.verify()
+            except Exception:
+                raise HTTPException(422, "The upload is not a valid supported image or exceeds the pixel limit.") from None
+    else:
+        signatures = {".wav": lambda: head.startswith(b"RIFF") and head[8:12] == b"WAVE",
+                      ".mp3": lambda: head.startswith(b"ID3") or head[:1] == b"\xff",
+                      ".m4a": lambda: head[4:8] == b"ftyp", ".aac": lambda: head[:1] == b"\xff",
+                      ".ogg": lambda: head.startswith(b"OggS"), ".flac": lambda: head.startswith(b"fLaC"),
+                      ".webm": lambda: head.startswith(b"\x1a\x45\xdf\xa3")}
+        if not signatures[suffix]():
+            raise HTTPException(422, "Audio bytes do not match the selected format.")
+
+
+async def _persist_upload(file, session_id=""):
+    kind = _detect_input_type(file)
+    settings = get_settings()
+    settings.temp_dir.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix="vozhi-", suffix=Path(file.filename or "").suffix.lower(), dir=settings.temp_dir)
+    path = Path(name)
+    try:
+        size = 0
+        with os.fdopen(fd, "wb") as target:
+            while chunk := await file.read(65536):
+                size += len(chunk)
+                if size > settings.max_upload_bytes:
+                    raise HTTPException(413, "Upload exceeds the configured file size limit.")
+                target.write(chunk)
+        if size == 0:
+            raise HTTPException(422, "The uploaded file is empty.")
+        await asyncio.to_thread(_validate_signature, path, kind)
+        return path
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    finally:
+        await file.close()
+
+
+def _cleanup(parsed):
+    for path in (parsed.uploaded_document_path, parsed.uploaded_audio_path):
+        if path:
+            path.unlink(missing_ok=True)
+
+
+def _detect_script(text):
+    for start, end, code in ((0x0B80, 0x0BFF, "ta-IN"), (0x0900, 0x097F, "hi-IN"),
+                              (0x0C00, 0x0C7F, "te-IN"), (0x0C80, 0x0CFF, "kn-IN"),
+                              (0x0D00, 0x0D7F, "ml-IN"), (0x0980, 0x09FF, "bn-IN"),
+                              (0x0A80, 0x0AFF, "gu-IN"), (0x0A00, 0x0A7F, "pa-IN"), (0x0B00, 0x0B7F, "od-IN")):
+        if any(start <= ord(c) <= end for c in text):
+            return code
+    return "en-IN"
+
+
+async def _normalize_query(parsed):
+    if parsed.uploaded_audio_path:
+        with measure("stt"):
+            stt = await asyncio.to_thread(sarvam_client.speech_to_text_with_metadata, str(parsed.uploaded_audio_path))
+        transcript = stt.get("transcript", "").strip()
+        if not transcript:
+            raise ServiceError("stt", "No speech could be transcribed. Please try a clearer recording.")
+        parsed.transcribed_text = transcript
+        parsed.raw_query = "\n".join(v for v in (parsed.raw_query, transcript) if v)
+        parsed.query_text = parsed.raw_query
+        parsed.query_language_code = stt.get("language_code", "en-IN")
+    else:
+        parsed.query_language_code = _detect_script(parsed.raw_query)
+    script_language = _detect_script(parsed.raw_query)
+    if script_language != "en-IN":
+        parsed.query_language_code = script_language
+    if len(parsed.raw_query) > get_settings().max_query_chars:
+        raise HTTPException(422, "Transcribed query exceeds the configured text limit.")
+    parsed.response_language_code = parsed.query_language_code
+    if parsed.query_language_code != "en-IN" and parsed.query_text:
+        # Native greetings can be handled deterministically without a network translation call.
+        if parsed.query_text.strip(" !.?") in {"வணக்கம்", "नमस्ते"}:
+            parsed.query_text = "hello"
+        else:
+            with measure("query_translation"):
+                result = await asyncio.to_thread(sarvam_client.translate_text, parsed.query_text, "en-IN", parsed.query_language_code)
+            parsed.query_text = result["translated_text"]
+    if len(parsed.query_text) > get_settings().max_query_chars:
+        raise HTTPException(422, "Translated query exceeds the configured text limit.")
+    return parsed
+
+
+async def _parse_chat_request(request):
+    parsed = ParsedChatRequest(session_id=uuid.uuid4().hex, input_type="text", query_text="")
+    try:
+        content_type = request.headers.get("content-type", "").lower()
+        if "application/json" in content_type:
+            payload = ChatJsonRequest.model_validate(await request.json())
+            parsed.session_id = payload.session_id or parsed.session_id
+            parsed.raw_query = parsed.query_text = payload.query.strip()
+        elif "multipart/form-data" in content_type:
+            async with request.form(max_files=2, max_fields=5, max_part_size=get_settings().max_upload_bytes) as form:
+                parsed.session_id = str(form.get("session_id") or parsed.session_id)
+                parsed.raw_query = parsed.query_text = "\n".join(str(form.get(k) or "").strip() for k in ("query", "text") if form.get(k))
+                files = [form.get("file"), form.get("audio_file") or form.get("voice_file")]
+                for file in files:
+                    if file is None:
+                        continue
+                    if not isinstance(file, StarletteUploadFile):
+                        raise HTTPException(422, "Expected a file upload.")
+                    kind = _detect_input_type(file)
+                    if (kind == "document" and parsed.uploaded_document_path) or (kind == "audio" and parsed.uploaded_audio_path):
+                        raise HTTPException(422, "Upload at most one document and one audio file.")
+                    path = await _persist_upload(file)
+                    if kind == "document":
+                        parsed.uploaded_document_path = path
+                        parsed.uploaded_document_name = Path(file.filename or "Document").name
+                    else:
+                        parsed.uploaded_audio_path = path
+                parsed.input_type = "document" if parsed.uploaded_document_path else "audio" if parsed.uploaded_audio_path else "text"
+        else:
+            raise HTTPException(415, "Use application/json or multipart/form-data.")
+        if len(parsed.raw_query) > get_settings().max_query_chars or not re.fullmatch(SESSION_PATTERN, parsed.session_id):
+            raise HTTPException(422, "Invalid query length or session ID.")
+        _require_session(request, parsed.session_id, create=True)
+        return await _normalize_query(parsed)
+    except (ValidationError, json.JSONDecodeError):
+        _cleanup(parsed)
+        raise HTTPException(422, "Invalid chat request.") from None
+    except BaseException:
+        _cleanup(parsed)
+        raise
+
+
+def _build_state(input_type, query_text, session_id, uploaded_file_path=None, transcribed_text="", raw_query="", query_language_code="en-IN", response_language_code="en-IN"):
+    history = db.get_session(session_id) or []
+    messages = []
+    for message in history[-get_settings().history_max_messages:]:
+        content = str(message.get("content", ""))[:4000]
+        if message.get("role") == "user":
+            messages.append(HumanMessage(content=content))
+        elif message.get("role") == "assistant":
+            messages.append(AIMessage(content=content))
+    messages.append(HumanMessage(content=query_text or "Explain this uploaded document."))
+    return {"messages": messages, "input_type": input_type, "raw_query": raw_query or query_text,
+            "current_query": query_text, "transcribed_text": transcribed_text,
+            "uploaded_file_path": str(uploaded_file_path) if uploaded_file_path else None,
+            "query_language_code": query_language_code, "response_language_code": response_language_code,
+            "documents_extracted": {}, "user_profile": db.get_profile(session_id) or {},
+            "retrieved_schemes": [], "synergy_schemes": [], "rag_completed": False,
+            "citations": [], "sources": [], "final_package": "", "confidence_score": 0.0,
+            "warnings": [], "eligibility_results": []}
+
+
+def _format_chat_response(session_id, state):
+    return {"session_id": session_id, "input_type": state.get("input_type"), "query": state.get("current_query", ""),
+            "raw_query": state.get("raw_query", ""), "transcribed_text": state.get("transcribed_text", ""),
+            "query_language_code": state.get("query_language_code", "en-IN"), "response_language_code": state.get("response_language_code", "en-IN"),
+            "answer": state.get("final_package", ""), "confidence": state.get("confidence_score", 0.0),
+            "confidence_type": "unverified; retrieval scores are not eligibility probabilities",
+            "matches": [{key: value for key, value in scheme.items() if key not in {"raw_json", "search_text"}} for scheme in state.get("retrieved_schemes", [])], "synergy_schemes": [],
+            "documents_extracted": state.get("documents_extracted", {}), "citations": state.get("citations", []),
+            "sources": state.get("sources", []), "warnings": state.get("warnings", []),
+            "retrieval": state.get("retrieval_metadata", {}), "eligibility": state.get("eligibility_results", [])}
+
+
+def _execute_chat(parsed):
+    # One lock covers reading history, graph execution and commit; both endpoints use this exact adapter.
+    with db.session_lock(parsed.session_id), measure("workflow"):
+        state = _build_state(parsed.input_type, parsed.query_text, parsed.session_id, parsed.uploaded_document_path,
+                             parsed.transcribed_text, parsed.raw_query, parsed.query_language_code, parsed.response_language_code)
+        state["user_profile"] = extract_profile(parsed.query_text, state["user_profile"]).model_dump(exclude_none=True)
+        state["profile_enabled"] = db.profile_enabled(parsed.session_id)
+        result = govassist_graph.invoke(state, config={"recursion_limit": get_settings().graph_recursion_limit})
+        payload = _format_chat_response(parsed.session_id, result)
+        # Never persist extracted document contents, inferred identity fields or whole retrieved records.
+        metadata = {key: payload[key] for key in ("citations", "sources", "confidence")}
+        metadata["response_language_code"] = payload["response_language_code"]
+        db.append_turn(parsed.session_id, parsed.raw_query or "Uploaded document", payload["answer"], metadata)
+        if state.get("profile_enabled"):
+            db.save_profile(parsed.session_id, state["user_profile"])
+        return payload
 
 
 @app.post("/chat")
 async def chat(request: Request):
-    parsed_request: ParsedChatRequest | None = None
+    parsed = await _parse_chat_request(request)
+    task = asyncio.create_task(asyncio.to_thread(_execute_chat, parsed))
     try:
-        parsed_request = await _parse_chat_request(request)
-
-        state = _build_state(
-            input_type=parsed_request.input_type,
-            query_text=parsed_request.query_text,
-            session_id=parsed_request.session_id,
-            uploaded_file_path=parsed_request.uploaded_document_path,
-            transcribed_text=parsed_request.transcribed_text,
-            raw_query=parsed_request.raw_query,
-            query_language_code=parsed_request.query_language_code,
-            response_language_code=parsed_request.response_language_code,
-        )
-        config = {"configurable": {"thread_id": parsed_request.session_id}}
-        result_state = govassist_graph.invoke(state, config=config)
-        return _format_chat_response(parsed_request.session_id, result_state)
-    except HTTPException:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        task.add_done_callback(lambda done: (_cleanup(parsed), done.exception() if not done.cancelled() else None))
         raise
-    except Exception as exc:
-        logger.exception("Chat request failed")
-        raise HTTPException(status_code=500, detail=f"Chat orchestration failed: {exc}") from exc
     finally:
-        if parsed_request:
-            for temp_path in (parsed_request.uploaded_document_path, parsed_request.uploaded_audio_path):
-                if temp_path and temp_path.exists():
-                    temp_path.unlink(missing_ok=True)
+        if task.done():
+            _cleanup(parsed)
+
+
+def _iter_answer_chunks(answer, chunk_size=None):
+    chunk_size = chunk_size or get_settings().stream_chunk_chars
+    # Slice actual text to preserve Markdown/newlines byte-for-byte when concatenated.
+    return [answer[i:i+chunk_size] for i in range(0, len(answer), chunk_size)]
 
 
 @app.post("/chat/stream")
 async def chat_stream(request: Request):
-    parsed_request = await _parse_chat_request(request)
-
-    state = _build_state(
-        input_type=parsed_request.input_type,
-        query_text=parsed_request.query_text,
-        session_id=parsed_request.session_id,
-        uploaded_file_path=parsed_request.uploaded_document_path,
-        transcribed_text=parsed_request.transcribed_text,
-        raw_query=parsed_request.raw_query,
-        query_language_code=parsed_request.query_language_code,
-        response_language_code=parsed_request.response_language_code,
-    )
-
+    parsed = await _parse_chat_request(request)
     async def event_stream():
+        task = asyncio.create_task(asyncio.to_thread(_execute_chat, parsed))
         try:
-            if parsed_request.transcribed_text:
-                yield json.dumps({"type": "transcript", "content": parsed_request.transcribed_text}) + "\n"
-            config = {"configurable": {"thread_id": parsed_request.session_id}}
-            result_state = await asyncio.to_thread(govassist_graph.invoke, state, config)
-            final_payload = _format_chat_response(parsed_request.session_id, result_state)
-
-            for chunk in _iter_answer_chunks(final_payload["answer"]):
+            if parsed.transcribed_text:
+                yield json.dumps({"type": "transcript", "content": parsed.transcribed_text}) + "\n"
+            # Shield the worker: cancellation must not delete its document during extraction.
+            result = await asyncio.shield(task)
+            for chunk in _iter_answer_chunks(result["answer"]):
                 yield json.dumps({"type": "chunk", "content": chunk}) + "\n"
-
-            yield json.dumps({"type": "final", "data": final_payload}) + "\n"
+            yield json.dumps({"type": "final", "data": result}) + "\n"
+        except ServiceError as exc:
+            yield json.dumps({"type": "error", "detail": exc.message, "category": exc.category}) + "\n"
+        except asyncio.CancelledError:
+            task.add_done_callback(lambda done: (_cleanup(parsed), done.exception() if not done.cancelled() else None))
+            raise
         except Exception as exc:
-            logger.exception("Streaming chat request failed")
-            yield json.dumps({"type": "error", "detail": f"Chat orchestration failed: {exc}"}) + "\n"
+            logger.error("stream_failed category=%s", type(exc).__name__)
+            yield json.dumps({"type": "error", "detail": "The chat request failed. Please try again.", "category": "internal"}) + "\n"
         finally:
-            for temp_path in (parsed_request.uploaded_document_path, parsed_request.uploaded_audio_path):
-                if temp_path and temp_path.exists():
-                    temp_path.unlink(missing_ok=True)
-
-    return StreamingResponse(event_stream(), media_type="application/x-ndjson")
+            if task.done():
+                _cleanup(parsed)
+    return StreamingResponse(event_stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/tts")
-def text_to_speech(req: TTSRequest):
-    text = req.text.strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="Text is required for TTS.")
-
-    audio_bytes = sarvam_client.text_to_speech_bytes(
-        text=text,
-        language_code=req.language_code,
-        speaker=req.speaker,
-    )
-    if not audio_bytes:
-        raise HTTPException(status_code=502, detail="TTS generation failed.")
-
-    return Response(
-        content=audio_bytes,
-        media_type="audio/wav",
-        headers={"Content-Disposition": 'inline; filename="vozhi-response.wav"'},
-    )
+async def text_to_speech(req: TTSRequest):
+    if not req.text.strip():
+        raise HTTPException(422, "Text is required.")
+    if req.language_code not in {"en-IN", "hi-IN", "ta-IN", "te-IN", "bn-IN", "kn-IN", "ml-IN", "mr-IN", "gu-IN", "pa-IN", "od-IN"}:
+        raise HTTPException(422, "Unsupported speech language.")
+    with measure("tts"):
+        audio = await asyncio.to_thread(sarvam_client.text_to_speech_bytes, req.text, req.language_code, req.speaker)
+    return Response(audio, media_type="audio/wav")
 
 
 @app.post("/scrape")
-def scrape(background_tasks: BackgroundTasks, ingest_after_scrape: bool = True):
-    def run_scrape_pipeline() -> None:
-        logger.info("[SCRAPE] Starting scraper pipeline (subprocess)")
-        logger.info("[SCRAPE] Script: %s", str(PROJECT_ROOT / 'scrape.py'))
-        logger.info("[SCRAPE] AUTO_INGEST=%s", 'true' if ingest_after_scrape else 'false')
+def scrape(request: Request, background_tasks: BackgroundTasks, ingest_after_scrape: bool = False):
+    _require_admin(request)
+    if ingest_after_scrape and get_settings().qdrant_mode == "local":
+        raise HTTPException(409, "Stop the API before indexing local Qdrant, or use QDRANT_MODE=server.")
+    def run():
+        import subprocess
+        import sys
         try:
-            proc = subprocess.Popen(
-                [sys.executable, str(PROJECT_ROOT / "scrape.py")],
-                cwd=str(PROJECT_ROOT),
-                env={**os.environ, "AUTO_INGEST": "true" if ingest_after_scrape else "false"},
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,  # merge stderr into stdout
-                text=True,
-                bufsize=1,
-            )
-
-            # Stream subprocess output line-by-line into the parent logger
-            scraper_logger = logging.getLogger("govassist.ingestion.scraper")
-            for line in proc.stdout:
-                stripped = line.rstrip()
-                if stripped:
-                    scraper_logger.info("%s", stripped)
-
-            proc.wait()
-            if proc.returncode == 0:
-                logger.info("[SCRAPE] Scraper pipeline completed successfully (exit code 0)")
-            else:
-                logger.error("[SCRAPE] Scraper pipeline exited with code %d", proc.returncode)
-        except Exception:
-            logger.exception("[SCRAPE] Scrape pipeline launcher failed")
-
-    background_tasks.add_task(run_scrape_pipeline)
-    return {
-        "status": "accepted",
-        "message": "Scraper started. Results will be stored in SQLite.",
-        "ingest_after_scrape": ingest_after_scrape,
-    }
+            completed = subprocess.run([sys.executable, str(get_settings().project_root / "scrape.py")],
+                cwd=get_settings().project_root, env={**os.environ, "AUTO_INGEST": str(ingest_after_scrape).lower()},
+                timeout=get_settings().scrape_job_timeout_seconds, capture_output=True)
+            logger.info("scrape_finished returncode=%s", completed.returncode)
+        except Exception as exc:
+            logger.error("scrape_failed category=%s", type(exc).__name__)
+    background_tasks.add_task(run)
+    return {"status": "accepted", "ingest_after_scrape": ingest_after_scrape}
 
 
-async def _parse_twilio_to_chat_request(msg_data: dict) -> ParsedChatRequest:
-    """Convert a parsed Twilio message dict into a ParsedChatRequest using the
-    exact same logic as _parse_chat_request, so WhatsApp and web share one pipeline."""
+async def _process_twilio_message_bg(msg_data):
     from govassist.integrations.twilio import twilio_client
-
-    session_id   = msg_data.get("from", "default")
-    text         = (msg_data.get("body") or "").strip()
-    media_url    = msg_data.get("media_url", "")
-    media_type   = (msg_data.get("media_type") or "").lower()
-
-    input_type               = "text"
-    query_text               = text
-    raw_query                = text
-    transcribed_text         = ""
-    query_language_code      = "en-IN"
-    response_language_code   = "en-IN"
-    uploaded_document_path: Path | None = None
-    uploaded_audio_path:    Path | None = None
-    uploaded_file_path:     Path | None = None
-    uploaded_document_name  = ""
-
-    # ── 1. Download media if present ────────────────────────────────────────
-    if media_url:
-        _ensure_temp_dir()
-        # Derive a file extension from the content-type so OCR/PDF routing works correctly
-        ext = (
-            ".pdf"  if media_type == "application/pdf" else
-            ".jpg"  if "jpeg" in media_type else
-            ".png"  if "png"  in media_type else
-            ".webp" if "webp" in media_type else
-            ".ogg"  if "ogg"  in media_type else
-            ".mp3"  if "mp3"  in media_type else
-            ".wav"  if "wav"  in media_type else
-            ".m4a"  if "m4a"  in media_type else
-            ""
-        )
-        safe_id  = session_id.replace("+", "").replace(":", "")
-        filename = f"{safe_id}_twilio_media{ext}"
-        save_path = str(TEMP_DIR / filename)
-
-        dl_path = twilio_client.download_media(media_url, save_path)
-        logger.info("[TWILIO] Downloaded media → %s (type=%s)", dl_path, media_type)
-
-        if dl_path:
-            dl_file = Path(dl_path)
-            if media_type.startswith("audio/"):
-                # ── Audio: STT → translate → treat like /chat audio upload ──
-                uploaded_audio_path = dl_file
-                uploaded_file_path  = dl_file
-                input_type          = "audio"
-
-                stt_payload      = sarvam_client.speech_to_text_with_metadata(dl_path)
-                transcribed_text = stt_payload.get("transcript", "").strip()
-                if not transcribed_text:
-                    raise HTTPException(status_code=502, detail="Audio transcription failed.")
-
-                query_language_code    = stt_payload.get("language_code", "en-IN")
-                response_language_code = query_language_code
-                raw_query              = _combine_query_inputs(text, transcribed_text)
-
-                if query_language_code != "en-IN":
-                    translated   = sarvam_client.translate_text(
-                        text=transcribed_text,
-                        source_language_code=query_language_code,
-                        target_language_code="en-IN",
-                    )
-                    translated_stt = translated.get("translated_text", transcribed_text).strip() or transcribed_text
-                else:
-                    translated_stt = transcribed_text
-
-                query_text = _combine_query_inputs(text, translated_stt)
-
-            elif media_type.startswith("image/") or media_type == "application/pdf":
-                # ── Image/PDF: treat like /chat document upload ───────────────
-                uploaded_document_path = dl_file
-                uploaded_document_name = dl_file.name
-                uploaded_file_path     = dl_file
-                input_type             = "document"
-                query_text             = text  # any caption the user typed
-
-            else:
-                logger.warning("[TWILIO] Unsupported media type '%s'; treating as text", media_type)
-
-    # ── 2. Translate text query (same as _parse_chat_request) ───────────────
-    if not media_url and query_text:
-        translated = sarvam_client.translate_text(
-            text=query_text,
-            source_language_code="auto",
-            target_language_code="en-IN",
-        )
-        query_language_code    = translated.get("source_language_code", "en-IN")
-        response_language_code = query_language_code
-        if query_language_code != "en-IN":
-            query_text = translated.get("translated_text", query_text).strip() or query_text
-
-    logger.info(
-        "[TWILIO] Parsed request — session=%s input_type=%s lang=%s",
-        session_id, input_type, response_language_code,
-    )
-
-    return ParsedChatRequest(
-        session_id=session_id,
-        input_type=input_type,
-        query_text=query_text,
-        raw_query=raw_query,
-        transcribed_text=transcribed_text,
-        uploaded_document_path=uploaded_document_path,
-        uploaded_audio_path=uploaded_audio_path,
-        uploaded_document_name=uploaded_document_name,
-        query_language_code=query_language_code,
-        response_language_code=response_language_code,
-    )
-
-
-async def _process_twilio_message_bg(msg_data: dict) -> None:
-    """Background task: runs the full GovAssist pipeline for a WhatsApp message.
-    Uses the exact same orchestration path as POST /chat.
-    """
-    from govassist.integrations.twilio import twilio_client
-
-    user_number   = msg_data.get("from", "")
-    parsed_request: ParsedChatRequest | None = None
-
+    parsed = ParsedChatRequest(session_id="wa-" + hmac.new(_cookie_key(), str(msg_data.get("from", "")).encode(), hashlib.sha256).hexdigest(),
+                               input_type="text", raw_query=str(msg_data.get("body", "")), query_text=str(msg_data.get("body", "")))
     try:
-        logger.info("[TWILIO] Processing message from %s", user_number)
-
-        # ── Step 1: Parse (same helpers as web /chat) ────────────────────────
-        parsed_request = await _parse_twilio_to_chat_request(msg_data)
-
-        # ── Step 2: Build LangGraph state (identical to web chat) ────────────
-        state = _build_state(
-            input_type=parsed_request.input_type,
-            query_text=parsed_request.query_text,
-            session_id=parsed_request.session_id,
-            uploaded_file_path=parsed_request.uploaded_document_path,
-            transcribed_text=parsed_request.transcribed_text,
-            raw_query=parsed_request.raw_query,
-            query_language_code=parsed_request.query_language_code,
-            response_language_code=parsed_request.response_language_code,
-        )
-
-        # ── Step 3: Run LangGraph agents (identical to web chat) ─────────────
-        config       = {"configurable": {"thread_id": parsed_request.session_id}}
-        logger.info("[TWILIO] Invoking govassist_graph for session=%s", parsed_request.session_id)
-        result_state = await asyncio.to_thread(govassist_graph.invoke, state, config)
-
-        # ── Step 4: Format response (identical to web chat) ──────────────────
-        final_payload = _format_chat_response(parsed_request.session_id, result_state)
-        answer        = final_payload.get("answer", "").strip()
-
-        if not answer:
-            answer = "I could not find a matching scheme. Please try a different query."
-
-        logger.info(
-            "[TWILIO] Response ready for %s — %d chars, confidence=%.2f",
-            user_number, len(answer), final_payload.get("confidence", 0.0),
-        )
-
-        # ── Step 5: Send WhatsApp reply ───────────────────────────────────────
-        twilio_client.send_proactive_message(user_number, answer)
-
-    except HTTPException as exc:
-        logger.warning("[TWILIO] Chat parsing rejected for %s: %s", user_number, exc.detail)
-        twilio_client.send_proactive_message(
-            user_number,
-            f"Sorry, I couldn't process your message: {exc.detail}"
-        )
-    except Exception:
-        logger.exception("[TWILIO] Pipeline failed for %s", user_number)
-        twilio_client.send_proactive_message(
-            user_number,
-            "Sorry, I am having trouble connecting to the Vozhi Orchestrator right now. Please try again.",
-        )
+        if not db.claim_session(parsed.session_id, "twilio"):
+            raise ServiceError("session", "WhatsApp session unavailable.")
+        media_url = msg_data.get("media_url")
+        if media_url:
+            media_type = str(msg_data.get("media_type", "")).lower()
+            suffix = {"application/pdf": ".pdf", "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "audio/ogg": ".ogg", "audio/mpeg": ".mp3", "audio/wav": ".wav", "audio/mp4": ".m4a"}.get(media_type)
+            if not suffix:
+                raise ServiceError("upload", "Unsupported WhatsApp media.", 415)
+            fd, name = tempfile.mkstemp(dir=get_settings().temp_dir, suffix=suffix, prefix="wa-")
+            os.close(fd)
+            path = Path(name)
+            path.unlink()  # The exclusive downloader creates its own file.
+            if media_type.startswith("audio/"):
+                parsed.uploaded_audio_path, parsed.input_type = path, "audio"
+            else:
+                parsed.uploaded_document_path, parsed.input_type = path, "document"
+            await asyncio.to_thread(twilio_client.download_media, media_url, str(path))
+            await asyncio.to_thread(_validate_signature, path, parsed.input_type)
+        await _normalize_query(parsed)
+        result = await asyncio.to_thread(_execute_chat, parsed)
+        await asyncio.to_thread(twilio_client.send_proactive_message, msg_data["from"], result["answer"])
+    except Exception as exc:
+        logger.error("whatsapp_failed category=%s", getattr(exc, "category", type(exc).__name__))
+        # The signed inbound request authorizes a response; make a single honest failure attempt.
+        try:
+            await asyncio.to_thread(twilio_client.send_proactive_message, msg_data["from"],
+                                    "Vozhi could not process this message. Please retry or send a text question.")
+        except Exception:
+            logger.error("whatsapp_error_delivery_failed")
     finally:
-        # Clean up temp files exactly as the web chat endpoint does
-        if parsed_request:
-            for temp_path in (parsed_request.uploaded_document_path, parsed_request.uploaded_audio_path):
-                if temp_path and temp_path.exists():
-                    temp_path.unlink(missing_ok=True)
-                    logger.debug("[TWILIO] Cleaned up temp file: %s", temp_path)
+        _cleanup(parsed)
 
 
 @app.post("/webhook/twilio")
 async def twilio_webhook(request: Request, background_tasks: BackgroundTasks):
-    """Twilio WhatsApp webhook.
-    Returns an empty TwiML immediately (Twilio's 15-second timeout),
-    then processes the full GovAssist pipeline in the background.
-    """
     from govassist.integrations.twilio import twilio_client
-
-    form     = await request.form()
-    msg_data = twilio_client.parse_incoming_message(dict(form))
-
-    logger.info(
-        "[TWILIO] Webhook received — from=%s has_media=%s",
-        msg_data.get("from"), bool(msg_data.get("media_url")),
-    )
-
-    # Acknowledge immediately so Twilio doesn't time out
-    fast_twiml = twilio_client.generate_twiml_response("")
-    background_tasks.add_task(_process_twilio_message_bg, msg_data)
-
-    return Response(content=fast_twiml, media_type="application/xml")
+    form = dict(await request.form(max_files=0, max_fields=40))
+    if not twilio_client.validate_webhook(str(request.url), form, request.headers.get("X-Twilio-Signature", "")):
+        raise HTTPException(403, "Invalid webhook signature.")
+    sid = str(form.get("MessageSid", ""))
+    if not sid or not re.fullmatch(r"[A-Za-z0-9]{1,64}", sid):
+        raise HTTPException(422, "Invalid webhook message ID.")
+    if db.register_webhook_event(sid):
+        background_tasks.add_task(_process_twilio_message_bg, twilio_client.parse_incoming_message(form))
+    return Response('<?xml version="1.0" encoding="UTF-8"?><Response/>', media_type="application/xml")

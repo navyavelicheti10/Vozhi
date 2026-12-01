@@ -1,6 +1,5 @@
 "use client";
 
-import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
@@ -30,49 +29,35 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-
-interface SchemeMatch {
-  scheme_name?: string;
-}
-
-interface SourceLink {
-  title: string;
-  url: string;
-}
-
-interface Attachment {
-  id: string;
-  name: string;
-  kind: "document" | "audio";
-}
-
-interface Message {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  attachments?: Attachment[];
-  matches?: SchemeMatch[];
-  citations?: string[];
-  confidence?: number;
-  sources?: SourceLink[];
-  responseLanguageCode?: string;
-}
-
-interface ChatSession {
-  id: string;
-  title: string;
-  messages: Message[];
-  updatedAt: number;
-}
+import { isSafeSourceUrl, readChatStream, selectSessionId, validateDocument } from "@/lib/chat";
+import type { Attachment, ChatSession, Message } from "@/lib/chat";
 
 const API_BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL || "").replace(/\/$/, "");
-const WHATSAPP_JOIN_CODE = "join grandfather-held";
-const WHATSAPP_NUMBER = "+14155238886";
+const WHATSAPP_JOIN_CODE = process.env.NEXT_PUBLIC_WHATSAPP_JOIN_CODE || "";
+const WHATSAPP_NUMBER = process.env.NEXT_PUBLIC_WHATSAPP_NUMBER || "";
+const ACTIVE_SESSION_KEY = "vozhi-active-session";
+const REQUEST_TIMEOUT_MS = Number(process.env.NEXT_PUBLIC_REQUEST_TIMEOUT_MS) || 180_000;
+const API_TIMEOUT_MS = Number(process.env.NEXT_PUBLIC_API_TIMEOUT_MS) || 30_000;
+const RECORDING_MAX_MS = Number(process.env.NEXT_PUBLIC_RECORDING_MAX_MS) || 120_000;
+const MAX_UPLOAD_BYTES = Number(process.env.NEXT_PUBLIC_MAX_UPLOAD_BYTES) || 10 * 1024 * 1024;
+const STREAM_MAX_BYTES = Number(process.env.NEXT_PUBLIC_STREAM_MAX_BYTES) || 4 * 1024 * 1024;
+const WHATSAPP_BASE_URL = (process.env.NEXT_PUBLIC_WHATSAPP_BASE_URL || "https://wa.me").replace(/\/$/, "");
 const INITIAL_ASSISTANT_MESSAGE =
   "Namaskaram! I am Vozhi, India’s Intelligent Benefits Orchestrator. How can I help you discover and unlock government schemes today?";
 
 function apiUrl(path: string): string {
   return `${API_BASE_URL}${path}`;
+}
+
+function fetchApi(path: string, init: RequestInit = {}, timeoutMs = API_TIMEOUT_MS): Promise<Response> {
+  const headers = new Headers(init.headers);
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return fetch(apiUrl(path), { credentials: "include", ...init, headers, signal: init.signal ? AbortSignal.any([init.signal, timeout]) : timeout });
+}
+
+async function responseError(response: Response): Promise<Error> {
+  const data = await response.json().catch(() => null);
+  return new Error(typeof data?.detail === "string" ? data.detail : `Request failed (${response.status}). Please try again.`);
 }
 
 export default function VozhiApp() {
@@ -88,6 +73,10 @@ export default function VozhiApp() {
   const [isRecording, setIsRecording] = useState(false);
   const [audioLoadingId, setAudioLoadingId] = useState<string | null>(null);
   const [playingMessageId, setPlayingMessageId] = useState<string | null>(null);
+  const [notice, setNotice] = useState("");
+  const [sessionLoading, setSessionLoading] = useState(true);
+  const [rememberProfile, setRememberProfile] = useState(false);
+  const [profileSaving, setProfileSaving] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -96,11 +85,15 @@ export default function VozhiApp() {
   const playbackUrlRef = useRef<string | null>(null);
   const sessionRef = useRef("");
   const loadRequestIdRef = useRef(0);
-  const saveTimeoutRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    sessionRef.current = session;
-  }, [session]);
+  const requestInFlightRef = useRef(false);
+  const sessionLoadingRef = useRef(true);
+  const profileSavingRef = useRef(false);
+  const requestAbortRef = useRef<AbortController | null>(null);
+  const recordingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const playbackRequestRef = useRef(0);
+  const recordingActiveRef = useRef(false);
+  const recordingRequestRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const buildAttachment = useCallback((file: File, kind: Attachment["kind"]): Attachment => {
     return {
@@ -111,7 +104,7 @@ export default function VozhiApp() {
   }, []);
 
   const createNewSession = useCallback((seedHistory?: ChatSession[]) => {
-    const newSessionId = `web-${Math.random().toString(36).substring(7)}`;
+    const newSessionId = `web-${crypto.randomUUID()}`;
     const initialMsg: Message = {
       id: Date.now().toString(),
       role: "assistant",
@@ -129,6 +122,7 @@ export default function VozhiApp() {
       const baseHistory = seedHistory ?? currentHistory;
       return [newSession, ...baseHistory.filter((chat) => chat.id !== newSessionId)];
     });
+    sessionRef.current = newSessionId;
     setSession(newSessionId);
     setMessages([initialMsg]);
     setActiveTab("chat");
@@ -137,25 +131,82 @@ export default function VozhiApp() {
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
     async function loadData() {
       try {
-        const res = await fetch(apiUrl("/api/sessions"));
+        const res = await fetchApi("/api/sessions", { signal: controller.signal });
         if (!res.ok) throw new Error("Failed to load sessions");
 
         const loadedHistory: ChatSession[] = await res.json();
+        if (controller.signal.aborted) return;
         setHistory(loadedHistory);
-        createNewSession(loadedHistory);
-      } catch (e) {
-        console.error("Failed to load history from DB", e);
+        let preferredId: string | null = null;
+        try { preferredId = window.localStorage.getItem(ACTIVE_SESSION_KEY); } catch { /* Storage may be disabled. */ }
+        const restoredId = selectSessionId(loadedHistory, preferredId);
+        if (restoredId) {
+          const detail = await fetchApi(`/api/sessions/${encodeURIComponent(restoredId)}`, { signal: controller.signal });
+          if (detail.status === 404) { createNewSession(loadedHistory); return; }
+          if (!detail.ok) throw await responseError(detail);
+          const data = await detail.json();
+          if (controller.signal.aborted) return;
+          sessionRef.current = restoredId;
+          setSession(restoredId);
+          setMessages(data.messages);
+          setActiveTab("chat");
+        } else {
+          createNewSession(loadedHistory);
+        }
+      } catch {
+        if (controller.signal.aborted) return;
+        setNotice("Saved conversations could not be loaded. Your saved history has not been deleted.");
         createNewSession([]);
+      } finally {
+        if (!controller.signal.aborted) {
+          sessionLoadingRef.current = false;
+          setSessionLoading(false);
+        }
       }
     }
 
     void loadData();
+    return () => controller.abort();
   }, [createNewSession]);
 
   useEffect(() => {
-    const storedTheme = window.localStorage.getItem("vozhi-theme");
+    if (session) {
+      try { window.localStorage.setItem(ACTIVE_SESSION_KEY, session); } catch { /* Chat still works without browser storage. */ }
+    }
+  }, [session]);
+
+  useEffect(() => {
+    if (!session) return;
+    const controller = new AbortController();
+    profileSavingRef.current = true;
+    setProfileSaving(true);
+    setRememberProfile(false);
+    async function loadProfilePreference() {
+      try {
+        const response = await fetchApi(`/api/sessions/${encodeURIComponent(session)}/profile`, { signal: controller.signal });
+        if (response.status === 404) return;
+        if (!response.ok) throw await responseError(response);
+        const data = await response.json();
+        if (!controller.signal.aborted) setRememberProfile(data.enabled === true);
+      } catch {
+        if (!controller.signal.aborted) setNotice("Remembered eligibility details could not be loaded.");
+      } finally {
+        if (!controller.signal.aborted) {
+          profileSavingRef.current = false;
+          setProfileSaving(false);
+        }
+      }
+    }
+    void loadProfilePreference();
+    return () => controller.abort();
+  }, [session]);
+
+  useEffect(() => {
+    let storedTheme: string | null = null;
+    try { storedTheme = window.localStorage.getItem("vozhi-theme"); } catch { /* Use browser preference. */ }
     const preferredTheme =
       storedTheme === "light" || storedTheme === "dark"
         ? storedTheme
@@ -167,12 +218,12 @@ export default function VozhiApp() {
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
-    window.localStorage.setItem("vozhi-theme", theme);
+    try { window.localStorage.setItem("vozhi-theme", theme); } catch { /* Theme remains usable. */ }
   }, [theme]);
 
   useEffect(() => {
     const hasUserMessage = messages.some((message) => message.role === "user");
-    if (session && messages.length > 0 && hasUserMessage) {
+    if (session && messages.length > 0 && hasUserMessage && !loading) {
       const firstUser = messages.find((message) => message.role === "user");
       const newTitle = firstUser
         ? (() => {
@@ -189,34 +240,26 @@ export default function VozhiApp() {
           chat.id === session ? { ...chat, updatedAt: Date.now(), title: newTitle, messages } : chat,
         ),
       );
-
-      if (saveTimeoutRef.current) {
-        window.clearTimeout(saveTimeoutRef.current);
-      }
-
-      saveTimeoutRef.current = window.setTimeout(() => {
-        fetch(apiUrl("/api/sessions"), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ session_id: session, title: newTitle, messages }),
-        }).catch(console.error);
-      }, 300);
     }
-
-    return () => {
-      if (saveTimeoutRef.current) {
-        window.clearTimeout(saveTimeoutRef.current);
-      }
-    };
-  }, [messages, session]);
+  }, [messages, session, loading]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      mediaRecorderRef.current?.stop();
+      mountedRef.current = false;
+      recordingActiveRef.current = false;
+      recordingRequestRef.current += 1;
+      requestAbortRef.current?.abort();
+      playbackRequestRef.current += 1;
+      if (recordingTimeoutRef.current) clearTimeout(recordingTimeoutRef.current);
+      if (mediaRecorderRef.current) {
+        mediaRecorderRef.current.onstop = null;
+        if (mediaRecorderRef.current.state !== "inactive") mediaRecorderRef.current.stop();
+      }
       mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
       playbackAudioRef.current?.pause();
       if (playbackUrlRef.current) {
@@ -226,6 +269,12 @@ export default function VozhiApp() {
   }, []);
 
   const cleanupPlayback = () => {
+    playbackRequestRef.current += 1;
+    setAudioLoadingId(null);
+    if (playbackAudioRef.current) {
+      playbackAudioRef.current.onended = null;
+      playbackAudioRef.current.onerror = null;
+    }
     playbackAudioRef.current?.pause();
     playbackAudioRef.current = null;
     if (playbackUrlRef.current) {
@@ -236,6 +285,8 @@ export default function VozhiApp() {
   };
 
   const startNewChat = async () => {
+    if (requestInFlightRef.current || recordingActiveRef.current || sessionLoadingRef.current || profileSavingRef.current) return;
+    cleanupPlayback();
     createNewSession();
   };
 
@@ -244,37 +295,58 @@ export default function VozhiApp() {
   };
 
   const loadChat = async (chatId: string) => {
+    if (requestInFlightRef.current || recordingActiveRef.current || profileSavingRef.current) return;
+    cleanupPlayback();
+    sessionLoadingRef.current = true;
+    setSessionLoading(true);
     setActiveTab("chat");
-    const requestId = Date.now();
-    loadRequestIdRef.current = requestId;
+    const requestId = ++loadRequestIdRef.current;
     try {
-      const res = await fetch(apiUrl(`/api/sessions/${chatId}`));
+      const res = await fetchApi(`/api/sessions/${encodeURIComponent(chatId)}`);
       if (res.ok) {
         const data = await res.json();
         if (loadRequestIdRef.current !== requestId) return;
+        sessionRef.current = chatId;
         setSession(chatId);
         setMessages(data.messages);
+        setUploadedDoc(null);
+        setInput("");
         return;
       }
 
       const localChat = history.find((chat) => chat.id === chatId);
-      if (localChat) {
+      if (localChat?.messages) {
         if (loadRequestIdRef.current !== requestId) return;
+        sessionRef.current = chatId;
         setSession(chatId);
         setMessages(localChat.messages);
+        setUploadedDoc(null);
+        setInput("");
+      } else {
+        throw await responseError(res);
       }
     } catch (e) {
-      console.error("Failed to load chat", e);
+      setNotice(e instanceof Error ? e.message : "The conversation could not be loaded.");
+    } finally {
+      if (loadRequestIdRef.current === requestId) {
+        sessionLoadingRef.current = false;
+        setSessionLoading(false);
+      }
     }
   };
 
   const deleteChat = async (chatId: string) => {
+    if (requestInFlightRef.current || recordingActiveRef.current || sessionLoadingRef.current || profileSavingRef.current) return;
+    sessionLoadingRef.current = true;
+    setSessionLoading(true);
     try {
-      const res = await fetch(apiUrl(`/api/sessions/${chatId}`), {
+      const res = await fetchApi(`/api/sessions/${encodeURIComponent(chatId)}`, {
         method: "DELETE",
       });
-      if (!res.ok && !(chatId === session && !messages.some((message) => message.role === "user"))) {
-        throw new Error("Failed to delete chat");
+      const localChat = history.find((chat) => chat.id === chatId);
+      const unsavedEmptyChat = localChat?.messages && !localChat.messages.some((message) => message.role === "user");
+      if (!res.ok && !(res.status === 404 && unsavedEmptyChat)) {
+        throw await responseError(res);
       }
 
       const remainingChats = history.filter((chat) => chat.id !== chatId);
@@ -289,7 +361,34 @@ export default function VozhiApp() {
         }
       }
     } catch (e) {
-      console.error("Failed to delete chat", e);
+      setNotice(e instanceof Error ? e.message : "The conversation could not be deleted.");
+    } finally {
+      sessionLoadingRef.current = false;
+      setSessionLoading(false);
+    }
+  };
+
+  const toggleProfileMemory = async () => {
+    if (!sessionRef.current || requestInFlightRef.current || recordingActiveRef.current || sessionLoadingRef.current || profileSavingRef.current) return;
+    profileSavingRef.current = true;
+    setProfileSaving(true);
+    const enabled = !rememberProfile;
+    try {
+      const response = await fetchApi(`/api/sessions/${encodeURIComponent(sessionRef.current)}/profile`, enabled ? {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ opt_in: true, profile: {} }),
+      } : { method: "DELETE" });
+      if (!response.ok) throw await responseError(response);
+      setRememberProfile(enabled);
+      setNotice(enabled
+        ? "Eligibility details you explicitly share can now be remembered for this conversation."
+        : "Remembered eligibility details cleared. Your chat messages remain available.");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "The eligibility preference could not be saved.");
+    } finally {
+      profileSavingRef.current = false;
+      setProfileSaving(false);
     }
   };
 
@@ -298,9 +397,13 @@ export default function VozhiApp() {
     userMessage: { content: string; attachments?: Attachment[] },
     options?: { replaceUserMessageWithTranscript?: boolean; pendingAssistantText?: string },
   ) => {
-    if (!sessionRef.current) return;
+    if (!sessionRef.current || requestInFlightRef.current || sessionLoadingRef.current || profileSavingRef.current) return;
+    requestInFlightRef.current = true;
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
+    setNotice("");
 
-    const userId = Date.now().toString();
+    const userId = crypto.randomUUID();
     const assistantId = `${userId}-assistant`;
     setMessages((prev) => [
       ...prev,
@@ -319,95 +422,77 @@ export default function VozhiApp() {
     setLoading(true);
 
     try {
-      const res = await fetch(apiUrl("/chat/stream"), request);
-      if (!res.ok) throw new Error("API Error");
+      // Chat has a longer timeout than metadata/TTS requests, including document OCR.
+      const res = await fetchApi("/chat/stream", { ...request, signal: controller.signal }, REQUEST_TIMEOUT_MS);
+      if (!res.ok) throw await responseError(res);
       if (!res.body) throw new Error("Streaming body unavailable");
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          const event = JSON.parse(line);
-
-          if (event.type === "transcript" && options?.replaceUserMessageWithTranscript) {
-            setMessages((prev) =>
-              prev.map((message) =>
-                message.id === userId
-                  ? {
-                      ...message,
-                      content: event.content || "Voice note",
-                    }
-                  : message,
-              ),
-            );
-          }
-
-          if (event.type === "chunk") {
-            setMessages((prev) =>
-              prev.map((message) =>
-                message.id === assistantId
-                  ? { ...message, content: `${message.content}${event.content}` }
-                  : message,
-              ),
-            );
-          }
-
-          if (event.type === "final") {
-            const data = event.data;
-            setMessages((prev) =>
-              prev.map((message) => {
-                if (message.id === userId && data.transcribed_text && options?.replaceUserMessageWithTranscript) {
-                  return { ...message, content: data.transcribed_text };
-                }
-                if (message.id === assistantId) {
-                  return {
-                    ...message,
-                    content: data.answer,
-                    matches: data.matches,
-                    confidence: data.confidence,
-                    citations: data.citations || [],
-                    sources: data.sources || [],
-                    responseLanguageCode: data.response_language_code || "en-IN",
-                  };
-                }
-                return message;
-              }),
-            );
-          }
-
-          if (event.type === "error") {
-            throw new Error(event.detail || "Streaming error");
-          }
+      let firstChunk = true;
+      await readChatStream(res.body, (event) => {
+        if (event.type === "transcript" && options?.replaceUserMessageWithTranscript) {
+          setMessages((prev) => prev.map((message) => message.id === userId
+            ? { ...message, content: event.content || "Voice note" } : message));
         }
+        if (event.type === "chunk") {
+          const replacePending = firstChunk;
+          firstChunk = false;
+          setMessages((prev) => prev.map((message) => message.id === assistantId
+            ? { ...message, content: `${replacePending ? "" : message.content}${event.content}` } : message));
+        }
+        if (event.type === "final") {
+          const data = event.data;
+          setMessages((prev) => prev.map((message) => {
+            if (message.id === userId && data.transcribed_text && options?.replaceUserMessageWithTranscript) {
+              return { ...message, content: data.transcribed_text };
+            }
+            if (message.id === assistantId) return {
+              ...message,
+              content: data.answer,
+              matches: data.matches,
+              confidence: data.confidence,
+              citations: data.citations || [],
+              sources: (data.sources || []).filter((source) => isSafeSourceUrl(source.url)),
+              responseLanguageCode: data.response_language_code || "en-IN",
+            };
+            return message;
+          }));
+        }
+      }, STREAM_MAX_BYTES);
+      // The server persists completed turns. Never overwrite them with browser snapshots.
+      try {
+        const historyResponse = await fetchApi("/api/sessions");
+        if (!historyResponse.ok) throw await responseError(historyResponse);
+        setHistory(await historyResponse.json());
+      } catch {
+        setNotice("The reply completed, but saved history could not be refreshed.");
       }
-    } catch {
+    } catch (error) {
+      if (!mountedRef.current) return;
+      const detail = controller.signal.aborted
+        ? "Request cancelled. Check your saved conversation before retrying, as the server may still complete it."
+        : error instanceof DOMException && error.name === "TimeoutError"
+        ? "The request timed out. Check your saved conversation before retrying."
+        : error instanceof Error ? error.message : "The request could not be completed.";
       setMessages((prev) =>
         prev.map((message) =>
           message.id === assistantId
             ? {
                 ...message,
-                content: "Sorry, I am having trouble connecting to the Vozhi Orchestrator right now.",
+                content: detail,
               }
             : message,
         ),
       );
     } finally {
+      requestAbortRef.current = null;
+      requestInFlightRef.current = false;
       setLoading(false);
       setUploadedDoc(null);
     }
   };
 
   const handleSend = async () => {
+    if (requestInFlightRef.current || loading || recordingActiveRef.current || sessionLoadingRef.current || profileSavingRef.current) return;
     if (!input.trim() && !uploadedDoc) return;
     if (!session) return;
 
@@ -444,23 +529,34 @@ export default function VozhiApp() {
   };
 
   const handleToggleRecording = async () => {
-    if (loading || !session) return;
+    if (requestInFlightRef.current || loading || sessionLoadingRef.current || profileSavingRef.current || !session) return;
 
-    if (isRecording) {
-      mediaRecorderRef.current?.stop();
-      setIsRecording(false);
+    if (recordingActiveRef.current) {
+      if (mediaRecorderRef.current?.state === "recording") {
+        mediaRecorderRef.current.stop();
+      } else {
+        recordingRequestRef.current += 1;
+        recordingActiveRef.current = false;
+        setIsRecording(false);
+      }
+      if (recordingTimeoutRef.current) clearTimeout(recordingTimeoutRef.current);
       return;
     }
 
+    recordingActiveRef.current = true;
+    const recordingRequest = ++recordingRequestRef.current;
+    setIsRecording(true);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!mountedRef.current || recordingRequestRef.current !== recordingRequest) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       mediaStreamRef.current = stream;
       audioChunksRef.current = [];
 
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm")
-        ? "audio/webm"
-        : "audio/mp4";
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const mimeType = ["audio/webm", "audio/mp4", "audio/ogg"].find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
       mediaRecorderRef.current = recorder;
 
       recorder.ondataavailable = (event) => {
@@ -470,14 +566,19 @@ export default function VozhiApp() {
       };
 
       recorder.onstop = () => {
+        recordingActiveRef.current = false;
+        if (recordingTimeoutRef.current) clearTimeout(recordingTimeoutRef.current);
+        setIsRecording(false);
         const audioBlob = new Blob(audioChunksRef.current, { type: recorder.mimeType || "audio/webm" });
-        const extension = recorder.mimeType.includes("mp4") ? "m4a" : "webm";
+        const extension = recorder.mimeType.includes("mp4") ? "m4a" : recorder.mimeType.includes("ogg") ? "ogg" : "webm";
         const audioFile = new File([audioBlob], `voice-note.${extension}`, {
           type: recorder.mimeType || "audio/webm",
         });
         mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
         mediaStreamRef.current = null;
         audioChunksRef.current = [];
+        if (!audioFile.size) { setNotice("The recording was empty. Please record again."); return; }
+        if (audioFile.size > MAX_UPLOAD_BYTES) { setNotice("The recording exceeded the upload limit. Please make a shorter recording."); return; }
 
         const formData = new FormData();
         formData.append("session_id", sessionRef.current);
@@ -506,8 +607,15 @@ export default function VozhiApp() {
       };
 
       recorder.start();
+      recordingTimeoutRef.current = setTimeout(() => {
+        if (recorder.state !== "inactive") recorder.stop();
+      }, RECORDING_MAX_MS);
       setIsRecording(true);
     } catch {
+      if (recordingRequestRef.current !== recordingRequest) return;
+      recordingActiveRef.current = false;
+      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
       setIsRecording(false);
       setMessages((prev) => [
         ...prev,
@@ -529,16 +637,16 @@ export default function VozhiApp() {
     }
 
     cleanupPlayback();
+    const playbackRequest = playbackRequestRef.current;
     setAudioLoadingId(messageId);
 
     try {
-      const res = await fetch(apiUrl("/tts"), {
+      const res = await fetchApi("/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           text,
           language_code: responseLanguageCode,
-          speaker: "shubh",
         }),
       });
       if (!res.ok) {
@@ -546,16 +654,17 @@ export default function VozhiApp() {
       }
 
       const audioBlob = await res.blob();
+      if (playbackRequestRef.current !== playbackRequest) return;
       const objectUrl = URL.createObjectURL(audioBlob);
       const audio = new Audio(objectUrl);
       playbackUrlRef.current = objectUrl;
       playbackAudioRef.current = audio;
       setPlayingMessageId(messageId);
-      audio.onended = () => {
-        cleanupPlayback();
-      };
+      audio.onended = cleanupPlayback;
+      audio.onerror = cleanupPlayback;
       await audio.play();
     } catch {
+      if (playbackRequestRef.current !== playbackRequest) return;
       cleanupPlayback();
       setMessages((prev) => [
         ...prev,
@@ -566,7 +675,7 @@ export default function VozhiApp() {
         },
       ]);
     } finally {
-      setAudioLoadingId(null);
+      if (playbackRequestRef.current === playbackRequest) setAudioLoadingId(null);
     }
   };
 
@@ -619,6 +728,7 @@ export default function VozhiApp() {
                 >
                   <button
                     onClick={() => void loadChat(chat.id)}
+                    disabled={loading || isRecording || sessionLoading || profileSaving}
                     className={`flex min-w-0 flex-1 items-center gap-3 px-3 py-2 text-left text-sm font-medium ${
                       session === chat.id && activeTab === "chat"
                         ? "text-zinc-900 dark:text-zinc-100"
@@ -631,6 +741,7 @@ export default function VozhiApp() {
                   <button
                     type="button"
                     aria-label={`Delete ${chat.title}`}
+                    disabled={loading || isRecording || sessionLoading || profileSaving}
                     onClick={(e) => {
                       e.stopPropagation();
                       void deleteChat(chat.id);
@@ -661,8 +772,10 @@ export default function VozhiApp() {
             <p className="mt-0.5 text-sm text-zinc-500 dark:text-zinc-400">
               {activeTab === "home"
                 ? "Overview of indexed schemes and assistant capabilities."
-                : "Discover eligible schemes, upload documents securely, and chat in any language."}
+                : "Explore scheme evidence, ask document questions, and chat in supported languages."}
             </p>
+            {notice && <p role="status" className="mt-2 max-w-xl text-sm text-amber-700 dark:text-amber-300">{notice}</p>}
+            {sessionLoading && <p role="status" className="mt-1 text-xs text-zinc-500">Loading conversation...</p>}
           </div>
           <div className="flex gap-3">
             <Button
@@ -675,6 +788,7 @@ export default function VozhiApp() {
             <Button
               variant="outline"
               onClick={() => void startNewChat()}
+              disabled={loading || isRecording || sessionLoading || profileSaving}
               className="flex h-9 items-center gap-2 rounded-lg text-sm font-medium shadow-sm dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
             >
               + New Chat
@@ -696,12 +810,13 @@ export default function VozhiApp() {
               <div className="rounded-3xl bg-gradient-to-br from-zinc-900 to-zinc-800 p-10 text-white shadow-xl">
                 <h1 className="mb-3 text-3xl font-bold tracking-tight">Welcome to Vozhi.</h1>
                 <p className="mb-8 max-w-2xl text-lg leading-relaxed text-zinc-300">
-                  India&apos;s first Intelligent Government Benefits Orchestrator. Vozhi turns
-                  natural voice and text queries into verified, bundled actionable benefits.
+                  Explore government schemes using text, voice, and documents. Check the
+                  available evidence and official sources before applying.
                 </p>
                 <div className="flex gap-4">
                   <Button
                     onClick={() => void startNewChat()}
+                    disabled={loading || isRecording || sessionLoading || profileSaving}
                     className="h-11 rounded-xl border-0 bg-white px-6 font-medium text-zinc-900 shadow-sm hover:bg-zinc-100"
                   >
                     <MessageSquare className="mr-2 h-4 w-4" /> Create New Chat
@@ -715,11 +830,11 @@ export default function VozhiApp() {
                     <FileText className="h-5 w-5 text-blue-600" />
                   </div>
                   <h3 className="mb-2 font-bold tracking-tight text-zinc-800 dark:text-zinc-100">
-                    Graph RAG Engine
+                    Scheme Discovery
                   </h3>
                   <p className="text-sm leading-relaxed text-zinc-500 dark:text-zinc-400">
-                    LlamaIndex PropertyGraph analyzes complex interdependencies between state
-                    and central schemes, creating perfectly tailored eligibility bundles.
+                    Search available scheme records and review benefits, eligibility
+                    information, and source links for the relevant results.
                   </p>
                 </div>
 
@@ -744,8 +859,8 @@ export default function VozhiApp() {
                     Document Intelligence
                   </h3>
                   <p className="text-sm leading-relaxed text-zinc-500 dark:text-zinc-400">
-                    Upload Aadhaar or income documents. PDF extraction and OCR pull key
-                    fields into the scheme-matching flow for better guidance.
+                    Ask questions about a PDF or image using text extraction and OCR.
+                    Share only the information needed for your question.
                   </p>
                 </div>
               </div>
@@ -791,7 +906,7 @@ export default function VozhiApp() {
                             <p className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
                               Official Links
                             </p>
-                            {message.sources.slice(0, 3).map((source, index) => (
+                            {message.sources.filter((source) => isSafeSourceUrl(source.url)).slice(0, 3).map((source, index) => (
                               <a
                                 key={`${source.url}-${index}`}
                                 href={source.url}
@@ -877,12 +992,23 @@ export default function VozhiApp() {
                       variant="ghost"
                       size="icon"
                       className="relative h-8 w-8 rounded-full text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-                      disabled={loading || isRecording}
+                      disabled={loading || isRecording || sessionLoading || profileSaving}
                     >
                       <input
                         type="file"
+                        aria-label="Attach a PDF or image"
+                        accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff"
+                        disabled={loading || isRecording || sessionLoading || profileSaving}
                         className="absolute inset-0 cursor-pointer opacity-0"
-                        onChange={(e) => e.target.files && setUploadedDoc(e.target.files[0])}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) {
+                            const error = validateDocument(file, MAX_UPLOAD_BYTES);
+                            setNotice(error || "");
+                            if (!error) setUploadedDoc(file);
+                          }
+                          e.target.value = "";
+                        }}
                       />
                       <Paperclip className="h-4 w-4" />
                     </Button>
@@ -892,7 +1018,9 @@ export default function VozhiApp() {
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
                     onKeyDown={handleKeyDown}
-                    placeholder="What's on your mind? Type a query or upload an Aadhaar card..."
+                    placeholder="Ask about a scheme or attach a document..."
+                    aria-label="Your question"
+                    disabled={loading || isRecording || sessionLoading || profileSaving}
                     className="min-h-[40px] max-h-[160px] w-full flex-1 resize-none border-0 bg-transparent px-0 py-2.5 text-[14px] text-zinc-800 shadow-none placeholder:text-zinc-400 focus:outline-none focus:ring-0 focus-visible:ring-0 dark:text-zinc-100 dark:placeholder:text-zinc-500"
                     rows={1}
                   />
@@ -900,7 +1028,8 @@ export default function VozhiApp() {
                   <div className="flex shrink-0 items-center gap-2 pb-1 pr-1">
                     <Button
                       onClick={() => void handleToggleRecording()}
-                      disabled={loading || !session}
+                      disabled={loading || sessionLoading || profileSaving || !session}
+                      aria-label={isRecording ? "Stop recording" : "Record a voice question"}
                       size="icon"
                       variant="ghost"
                       className={`h-8 w-8 rounded-full transition-all ${
@@ -912,14 +1041,28 @@ export default function VozhiApp() {
                       {isRecording ? <Square className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
                     </Button>
                     <Button
-                      onClick={() => void handleSend()}
-                      disabled={loading || isRecording || !session || (!input.trim() && !uploadedDoc)}
+                      onClick={() => loading ? requestAbortRef.current?.abort() : void handleSend()}
+                      disabled={!loading && (isRecording || sessionLoading || profileSaving || !session || (!input.trim() && !uploadedDoc))}
+                      aria-label={loading ? "Cancel request" : "Send question"}
                       size="icon"
                       className="h-8 w-8 rounded-full bg-zinc-600 text-white transition-all hover:bg-zinc-800 disabled:opacity-30 disabled:hover:bg-zinc-600 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-300"
                     >
-                      <ArrowUp className="h-4 w-4" />
+                      {loading ? <Square className="h-4 w-4" /> : <ArrowUp className="h-4 w-4" />}
                     </Button>
                   </div>
+                </div>
+                <div className="w-full border-t border-zinc-100 px-4 py-2 text-xs text-zinc-600 dark:border-zinc-800 dark:text-zinc-300">
+                  <label className="inline-flex cursor-pointer items-center gap-2" title="Store only eligibility details you share for this conversation. Clearing does not delete chat messages.">
+                    <input type="checkbox" checked={rememberProfile}
+                      disabled={loading || isRecording || sessionLoading || profileSaving || !session}
+                      aria-describedby="profile-memory-help" aria-busy={profileSaving}
+                      onChange={() => void toggleProfileMemory()} />
+                    Remember eligibility details
+                    {profileSaving && <Loader2 className="h-3 w-3 animate-spin" aria-label="Loading preference" />}
+                  </label>
+                  <p id="profile-memory-help" className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                    Store details you share for this conversation. Uncheck to clear; chat messages remain.
+                  </p>
                 </div>
               </div>
             </div>
@@ -940,28 +1083,18 @@ export default function VozhiApp() {
                     Try Vozhi on WhatsApp
                   </DialogTitle>
                   <DialogDescription className="mt-1 text-left text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
-                    Scan the QR or send the code below.
+                    Open WhatsApp using the configured number and join code.
                   </DialogDescription>
                 </div>
               </div>
             </div>
           </DialogHeader>
           <div className="space-y-4 px-5 py-5">
-            <div className="mx-auto w-fit rounded-3xl border border-emerald-100 bg-gradient-to-b from-white to-emerald-50 p-3 shadow-sm dark:border-emerald-900/60 dark:from-zinc-950 dark:to-emerald-950/20">
-              <div className="overflow-hidden rounded-2xl border border-zinc-200 bg-white p-2 dark:border-zinc-700 dark:bg-zinc-50">
-                <Image
-                  src="/whatsapp-qr.svg"
-                  alt="WhatsApp QR code for joining Vozhi"
-                  width={180}
-                  height={180}
-                  className="h-[180px] w-[180px]"
-                  priority
-                />
-              </div>
-              <p className="mt-2 text-center text-[11px] font-medium uppercase tracking-[0.22em] text-emerald-700 dark:text-emerald-300">
-                Scan To Join
-              </p>
-            </div>
+            {WHATSAPP_NUMBER ? (
+              <a className="block rounded-2xl bg-emerald-600 p-3 text-center font-medium text-white hover:bg-emerald-700"
+                href={`${WHATSAPP_BASE_URL}/${WHATSAPP_NUMBER.replace(/\D/g, "")}?text=${encodeURIComponent(WHATSAPP_JOIN_CODE)}`}
+                target="_blank" rel="noreferrer">Open WhatsApp</a>
+            ) : <p className="text-sm text-zinc-600 dark:text-zinc-300">WhatsApp access is not configured for this installation.</p>}
 
             <div className="grid gap-3">
               <div className="rounded-2xl border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
@@ -969,7 +1102,7 @@ export default function VozhiApp() {
                   WhatsApp Number
                 </p>
                 <p className="mt-1 select-all font-mono text-sm text-zinc-900 dark:text-zinc-100">
-                  {WHATSAPP_NUMBER}
+                  {WHATSAPP_NUMBER || "Unavailable"}
                 </p>
               </div>
               <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-3 dark:border-emerald-900/70 dark:bg-emerald-950/20">
@@ -977,11 +1110,11 @@ export default function VozhiApp() {
                   Join Code
                 </p>
                 <p className="mt-1 select-all font-mono text-sm text-emerald-900 dark:text-emerald-100">
-                  {WHATSAPP_JOIN_CODE}
+                  {WHATSAPP_JOIN_CODE || "No join code required"}
                 </p>
               </div>
               <div className="rounded-2xl border border-zinc-200 bg-zinc-50 p-3 text-sm leading-relaxed text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-300">
-                Scan the QR or send the join code, then start chatting with Vozhi.
+                If a join code is provided, send it first, then start chatting with Vozhi.
               </div>
             </div>
           </div>
